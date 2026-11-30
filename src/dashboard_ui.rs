@@ -4,6 +4,7 @@ use gtk::glib;
 use crate::{dashboards::{self, Dashboard, Gadget, Release}, jira::{Credentials, Issue, JiraClient}, preferences};
 
 const PAGE_PREFIX: &str = "jira-dashboard-";
+const RELEASES_PAGE: &str = "jira-releases";
 type OpenIssue = Rc<dyn Fn(&str)>;
 
 fn background<T: Send + 'static>(
@@ -47,28 +48,77 @@ fn note(container: &gtk::Box, text: &str) {
     container.append(&message);
 }
 
-fn issues(container: &gtk::Box, items: &[Issue], open: &OpenIssue) {
-    if items.is_empty() { note(container, "No matching issues."); return; }
-    let suffix = if items.len() >= 500 { " (first 500)" } else { "" };
-    note(container, &format!("{} issues{suffix}", items.len()));
+fn issue_list(items: &[Issue], open: &OpenIssue) -> gtk::ListBox {
     let list = gtk::ListBox::new();
     list.set_selection_mode(gtk::SelectionMode::None);
-    list.add_css_class("boxed-list");
+    list.add_css_class("navigation-sidebar");
+    let keys: Vec<_> = items.iter().map(|issue| issue.key.clone()).collect();
     for issue in items {
-        let row = adw::ActionRow::builder()
-            .title(format!("{} — {}", issue.key, issue.summary))
-            .subtitle(format!("{} · {} · {}", issue.status, issue.assignee, issue.fix_versions.join(", ")))
-            .activatable(true)
-            .build();
-        row.set_use_markup(false);
-        let key = issue.key.clone();
-        let open = open.clone();
-        row.connect_activated(move |_| open(&key));
+        let row = gtk::ListBoxRow::new();
+        row.set_activatable(true);
+        let line = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        line.set_margin_top(8);
+        line.set_margin_bottom(8);
+        line.set_margin_start(10);
+        line.set_margin_end(10);
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let key = label(&issue.key);
+        key.add_css_class("heading");
+        key.add_css_class("accent");
+        top.append(&key);
+        let status = gtk::Label::new(Some(&issue.status));
+        status.add_css_class("dim-label");
+        status.set_hexpand(true);
+        status.set_xalign(1.0);
+        status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        top.append(&status);
+        line.append(&top);
+        let summary = gtk::Label::new(Some(&issue.summary));
+        summary.set_xalign(0.0);
+        summary.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        summary.set_tooltip_text(Some(&issue.summary));
+        line.append(&summary);
+        let details = [issue.assignee.as_str(), &issue.fix_versions.join(", ")]
+            .into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        if !details.is_empty() {
+            let meta = gtk::Label::new(Some(&details));
+            meta.add_css_class("dim-label");
+            meta.add_css_class("caption");
+            meta.set_xalign(0.0);
+            meta.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            line.append(&meta);
+        }
+        row.set_child(Some(&line));
         list.append(&row);
     }
-    container.append(&list);
+    let open = open.clone();
+    list.connect_row_activated(move |_, row| {
+        if let Some(key) = keys.get(row.index() as usize) { open(key); }
+    });
+    list
 }
 
+fn issues(container: &gtk::Box, items: &[Issue], open: &OpenIssue, preview: bool) {
+    if items.is_empty() { note(container, "No matching issues."); return; }
+    let count = if preview { items.len().min(5) } else { items.len() };
+    let list = issue_list(&items[..count], open);
+    container.append(&list);
+    if count < items.len() {
+        let remaining = issue_list(&items[count..], open);
+        remaining.set_visible(false);
+        container.append(&remaining);
+        let toggle = gtk::Button::with_label(&format!("Show all {} issues", items.len()));
+        toggle.add_css_class("flat");
+        let total = items.len();
+        toggle.connect_clicked(move |button| {
+            let expanded = !remaining.is_visible();
+            remaining.set_visible(expanded);
+            if expanded { button.set_label("Show fewer issues"); }
+            else { button.set_label(&format!("Show all {total} issues")); }
+        });
+        container.append(&toggle);
+    }
+}
 
 fn page_name(id: &str) -> String { format!("{PAGE_PREFIX}{id}") }
 
@@ -84,25 +134,17 @@ pub fn close_one(tabs: &adw::TabView, id: &str) {
 
 pub fn close(tabs: &adw::TabView) {
     let pages: Vec<_> = (0..tabs.n_pages()).map(|i| tabs.nth_page(i))
-        .filter(|page| page.child().widget_name().starts_with(PAGE_PREFIX)).collect();
+        .filter(|page| {
+            let name = page.child().widget_name();
+            name.starts_with(PAGE_PREFIX) || name == RELEASES_PAGE
+        }).collect();
     for page in pages { tabs.close_page(&page); }
-}
-
-fn save_project(site: &str, id: &str, project: &str) -> anyhow::Result<Dashboard> {
-    let mut saved = preferences::load_dashboards(site)?;
-    let dashboard = saved.iter_mut().find(|d| d.id == id)
-        .ok_or_else(|| anyhow::anyhow!("Dashboard is no longer saved"))?;
-    dashboard.project = project.to_owned();
-    let result = dashboard.clone();
-    preferences::save_dashboards(site, &saved)?;
-    Ok(result)
 }
 
 #[derive(Clone)]
 struct View {
     account: Credentials,
-    projects: Vec<String>,
-    dashboard: Rc<RefCell<Dashboard>>,
+    dashboard: Dashboard,
     body: glib::WeakRef<gtk::Box>,
     open_issue: OpenIssue,
     generation: Rc<Cell<u64>>,
@@ -113,7 +155,7 @@ impl View {
         let Some(body) = self.body.upgrade() else { return; };
         self.generation.set(self.generation.get().wrapping_add(1));
         let generation = self.generation.get();
-        let dashboard = self.dashboard.borrow().clone();
+        let dashboard = self.dashboard.clone();
         clear(&body);
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -125,75 +167,13 @@ impl View {
         let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
         refresh.add_css_class("flat");
         refresh.set_tooltip_text(Some("Refresh dashboard"));
-        let settings = gtk::MenuButton::builder().icon_name("emblem-system-symbolic")
-            .tooltip_text("Configure local widgets").build();
-        settings.add_css_class("flat");
         let url = format!("{}/jira/dashboards/{}", self.account.base_url, dashboard.id);
         let browser = gtk::LinkButton::with_label(&url, "Open in Jira");
         header.append(&refresh);
-        header.append(&settings);
         header.append(&browser);
         body.append(&header);
         let view = self.clone();
         refresh.connect_clicked(move |_| view.render());
-
-        // Release dates are a local optional widget, not part of every Jira
-        // dashboard. An empty project means the widget is disabled.
-        let popover = gtk::Popover::new();
-        let menu = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        menu.set_margin_top(12);
-        menu.set_margin_bottom(12);
-        menu.set_margin_start(12);
-        menu.set_margin_end(12);
-        menu.append(&heading("Local widgets"));
-        menu.append(&label("Upcoming releases"));
-        let mut project_keys = self.projects.clone();
-        if !dashboard.project.is_empty() && !project_keys.contains(&dashboard.project) {
-            project_keys.push(dashboard.project.clone());
-        }
-        let mut names = vec!["Disabled"];
-        names.extend(project_keys.iter().map(String::as_str));
-        let project = gtk::DropDown::from_strings(&names);
-        let selected = project_keys.iter().position(|p| p == &dashboard.project)
-            .map_or(0, |i| i as u32 + 1);
-        project.set_selected(selected);
-        menu.append(&project);
-        let apply = gtk::Button::with_label("Apply");
-        menu.append(&apply);
-        let error = label("");
-        menu.append(&error);
-        popover.set_child(Some(&menu));
-        settings.set_popover(Some(&popover));
-        {
-            let view = self.clone();
-            let project = project.downgrade();
-            let error = error.downgrade();
-            let popover = popover.downgrade();
-            apply.connect_clicked(move |_| {
-                let Some(project) = project.upgrade() else { return; };
-                let key = project.selected().checked_sub(1)
-                    .and_then(|i| project_keys.get(i as usize)).map(String::as_str).unwrap_or("");
-                let id = view.dashboard.borrow().id.clone();
-                match save_project(&view.account.base_url, &id, key) {
-                    Ok(dashboard) => {
-                        *view.dashboard.borrow_mut() = dashboard;
-                        if let Some(popover) = popover.upgrade() { popover.popdown(); }
-                        view.render();
-                    }
-                    Err(err) => if let Some(error) = error.upgrade() { error.set_text(&err.to_string()); },
-                }
-            });
-        }
-
-        if !dashboard.project.is_empty() {
-            let group = widget_card();
-            group.append(&heading("Upcoming releases"));
-            note(&group, &format!("{} · Local widget", dashboard.project));
-            let release_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
-            group.append(&release_box);
-            body.append(&group);
-            load_releases(&release_box, &self.account, &dashboard.project, &self.open_issue);
-        }
 
         let gadgets = gtk::Box::new(gtk::Orientation::Vertical, 12);
         body.append(&gadgets);
@@ -210,22 +190,48 @@ impl View {
                 Ok(items) if items.is_empty() => note(&container, "No dashboard gadgets returned by Jira."),
                 Ok(items) => {
                     let mut unsupported = Vec::new();
-                    let mut rendered = false;
-                    for Gadget { title, data } in items {
+                    let mut columns = std::collections::BTreeMap::<u64, gtk::Box>::new();
+                    for Gadget { title, data, column } in items {
                         match data {
                             Ok(items) => {
-                                let group = widget_card();
-                                group.append(&heading(&title));
-                                issues(&group, &items, &view.open_issue);
-                                container.append(&group);
-                                rendered = true;
+                                let (card, content) = widget_card();
+                                let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                                let title = heading(&title);
+                                title.set_hexpand(true);
+                                header.append(&title);
+                                let count = gtk::Label::new(Some(&if items.len() >= 500 {
+                                    "500+ issues".to_owned()
+                                } else { format!("{} issues", items.len()) }));
+                                count.add_css_class("dim-label");
+                                count.set_valign(gtk::Align::Start);
+                                header.append(&count);
+                                content.append(&header);
+                                content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                                issues(&content, &items, &view.open_issue, true);
+                                columns.entry(column).or_insert_with(|| {
+                                    let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
+                                    column.set_hexpand(true);
+                                    column.set_valign(gtk::Align::Start);
+                                    column
+                                }).append(&card);
                             }
                             Err(error) => unsupported.push((title, error)),
                         }
                     }
-                    if !rendered && !unsupported.is_empty() {
-                        note(&container, "No gadgets on this dashboard can currently be displayed in Desk for Jira. Open in Jira to view the original dashboard.");
+                    if columns.is_empty() && !unsupported.is_empty() {
+                        let empty = adw::StatusPage::builder()
+                            .icon_name("view-grid-symbolic")
+                            .title("No supported gadgets")
+                            .description("Open the original dashboard in Jira to view its content.")
+                            .build();
+                        container.append(&empty);
                     }
+                    // Respect Jira's column assignment without adding fabricated
+                    // widgets. Each column stacks cards independently.
+                    let grid = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                    grid.set_homogeneous(true);
+                    for column in columns.into_values() { grid.append(&column); }
+                    if grid.first_child().is_some() { container.append(&grid); }
                     if !unsupported.is_empty() {
                         let expander = gtk::Expander::new(Some(&format!("Unavailable gadgets ({})", unsupported.len())));
                         let details = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -246,26 +252,34 @@ impl View {
     }
 }
 
-fn widget_card() -> gtk::Box {
-    let group = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    group.add_css_class("card");
-    group.set_margin_bottom(4);
-    group
+fn widget_card() -> (gtk::Box, gtk::Box) {
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    card.add_css_class("card");
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    card.append(&content);
+    (card, content)
 }
 
-pub fn show(tabs: &adw::TabView, account: Credentials, mut projects: Vec<String>, dashboard: Dashboard, open_issue: OpenIssue) {
-    if let Some(page) = existing(tabs, &dashboard.id) {
-        tabs.set_selected_page(&page);
-        return;
-    }
-    projects.sort();
-    projects.dedup();
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 14);
+fn page_body() -> gtk::Box {
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 16);
     body.set_margin_top(20);
     body.set_margin_start(24);
     body.set_margin_end(24);
     body.set_margin_bottom(20);
     body.set_hexpand(true);
+    body
+}
+
+pub fn show(tabs: &adw::TabView, account: Credentials, dashboard: Dashboard, open_issue: OpenIssue) {
+    if let Some(page) = existing(tabs, &dashboard.id) {
+        tabs.set_selected_page(&page);
+        return;
+    }
+    let body = page_body();
     let scroll = gtk::ScrolledWindow::builder().hexpand(true).vexpand(true)
         .hscrollbar_policy(gtk::PolicyType::Never).child(&body).build();
     scroll.set_widget_name(&page_name(&dashboard.id));
@@ -273,10 +287,87 @@ pub fn show(tabs: &adw::TabView, account: Credentials, mut projects: Vec<String>
     page.set_title(&dashboard.name);
     tabs.set_selected_page(&page);
     let view = View {
-        account, projects, dashboard: Rc::new(RefCell::new(dashboard)),
-        body: body.downgrade(), open_issue, generation: Rc::new(Cell::new(0)),
+        account, dashboard, body: body.downgrade(), open_issue, generation: Rc::new(Cell::new(0)),
     };
     view.render();
+}
+
+pub fn show_releases(tabs: &adw::TabView, account: Credentials, mut projects: Vec<String>, open: OpenIssue) {
+    if let Some(page) = (0..tabs.n_pages()).map(|i| tabs.nth_page(i))
+        .find(|page| page.child().widget_name() == RELEASES_PAGE) {
+        tabs.set_selected_page(&page);
+        return;
+    }
+    projects.sort();
+    projects.dedup();
+    let root = page_body();
+    root.set_widget_name(RELEASES_PAGE);
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let title = label("Releases");
+    title.add_css_class("title-1");
+    title.set_hexpand(true);
+    header.append(&title);
+    let names: Vec<_> = projects.iter().map(String::as_str).collect();
+    let selector = gtk::DropDown::from_strings(&names);
+    selector.set_tooltip_text(Some("Jira project"));
+    header.append(&selector);
+    let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
+    refresh.add_css_class("flat");
+    refresh.set_tooltip_text(Some("Refresh releases"));
+    header.append(&refresh);
+    root.append(&header);
+    let split = gtk::Paned::new(gtk::Orientation::Horizontal);
+    split.set_vexpand(true);
+    split.set_position(320);
+    split.set_resize_start_child(false);
+    split.set_shrink_start_child(false);
+    let versions = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    versions.set_width_request(240);
+    let results = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    results.set_margin_start(12);
+    let left = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true).child(&versions).build();
+    let right = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never)
+        .hexpand(true).vexpand(true).child(&results).build();
+    split.set_start_child(Some(&left));
+    split.set_end_child(Some(&right));
+    root.append(&split);
+    let page = tabs.append(&root);
+    page.set_title("Releases");
+    tabs.set_selected_page(&page);
+    let saved = preferences::load_release_project(&account.base_url).unwrap_or_default();
+    if let Some(index) = projects.iter().position(|p| p == &saved) { selector.set_selected(index as u32); }
+    let request = Rc::new(Cell::new(0u64));
+    let load: Rc<dyn Fn(u32)> = {
+        let versions = versions.downgrade();
+        let results = results.downgrade();
+        Rc::new(move |index| {
+            let (Some(versions), Some(results)) = (versions.upgrade(), results.upgrade()) else { return; };
+            request.set(request.get().wrapping_add(1));
+            clear(&versions);
+            clear(&results);
+            let Some(project) = projects.get(index as usize) else {
+                note(&versions, "No accessible projects.");
+                return;
+            };
+            if let Err(error) = preferences::save_release_project(&account.base_url, project) {
+                note(&results, &format!("Could not remember project: {error}"));
+            }
+            load_releases(&versions, &results, &account, project, &open, &request);
+        })
+    };
+    {
+        let load = load.clone();
+        selector.connect_selected_notify(move |selector| load(selector.selected()));
+    }
+    {
+        let load = load.clone();
+        let selector = selector.downgrade();
+        refresh.connect_clicked(move |_| {
+            if let Some(selector) = selector.upgrade() { load(selector.selected()); }
+        });
+    }
+    load(selector.selected());
 }
 
 pub fn add_dialog(parent: &impl IsA<gtk::Window>, account: Credentials, saved: Vec<Dashboard>, add_dashboard: Rc<dyn Fn(Dashboard) -> bool>) {
@@ -374,68 +465,83 @@ pub fn add_dialog(parent: &impl IsA<gtk::Window>, account: Credentials, saved: V
     });
     window.present();
 }
-fn load_releases(container: &gtk::Box, account: &Credentials, project: &str, open: &OpenIssue) {
-    clear(container);
-    note(container, "Loading releases…");
+fn load_releases(
+    versions: &gtk::Box, results: &gtk::Box, account: &Credentials, project: &str,
+    open: &OpenIssue, request: &Rc<Cell<u64>>,
+) {
+    versions.append(&heading("Unreleased versions"));
+    note(versions, "Loading releases…");
+    note(results, "Select a version to see its bugs.");
     let account = account.clone();
     let project = project.to_owned();
-    let container = container.downgrade();
+    let versions = versions.downgrade();
+    let results = results.downgrade();
     let worker_account = account.clone();
     let open = open.clone();
+    let request = request.clone();
+    let generation = request.get();
     background(move || dashboards::releases(&JiraClient::new(worker_account)?, &project), move |result| {
-        let Some(container) = container.upgrade() else { return; };
-        clear(&container);
+        if request.get() != generation { return; }
+        let Some(versions) = versions.upgrade() else { return; };
+        clear(&versions);
+        versions.append(&heading("Unreleased versions"));
         let releases = match result {
             Ok(releases) => releases,
-            Err(error) => { note(&container, &format!("Could not load releases: {error}")); return; }
+            Err(error) => { note(&versions, &format!("Could not load releases: {error}")); return; }
         };
-        if releases.is_empty() { note(&container, "No unreleased versions."); return; }
-        let results = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        let request = Rc::new(Cell::new(0u64));
+        if releases.is_empty() { note(&versions, "No unreleased versions."); return; }
+        let bug_request = Rc::new(Cell::new(0u64));
         let list = gtk::ListBox::new();
         list.add_css_class("boxed-list");
-        list.set_selection_mode(gtk::SelectionMode::None);
+        list.set_selection_mode(gtk::SelectionMode::Single);
+        list.set_activate_on_single_click(true);
         for Release { id, name, date } in releases {
             let row = adw::ActionRow::builder()
                 .title(&name)
                 .subtitle(if date.is_empty() { "No release date" } else { &date })
-                .activatable(true)
-                .build();
+                .activatable(true).build();
             row.set_use_markup(false);
-            let arrow = gtk::Image::from_icon_name("go-next-symbolic");
-            row.add_suffix(&arrow);
+            row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
             let account = account.clone();
-            let results = results.downgrade();
+            let results = results.clone();
             let request = request.clone();
+            let bug_request = bug_request.clone();
             let open = open.clone();
             row.connect_activated(move |_| {
+                if request.get() != generation { return; }
                 let Some(results) = results.upgrade() else { return; };
                 clear(&results);
-                results.append(&heading(&format!("Bugs — {name}")));
+                results.append(&heading(&name));
                 note(&results, "Loading bugs…");
-                request.set(request.get().wrapping_add(1));
-                let generation = request.get();
+                bug_request.set(bug_request.get().wrapping_add(1));
+                let bug_generation = bug_request.get();
+                let bug_request = bug_request.clone();
                 let request = request.clone();
                 let account = account.clone();
                 let id = id.clone();
                 let name = name.clone();
+                let date = date.clone();
                 let open = open.clone();
                 let results = results.downgrade();
                 background(move || dashboards::release_bugs(&JiraClient::new(account)?, &id), move |result| {
-                    if request.get() != generation { return; }
+                    if request.get() != generation || bug_request.get() != bug_generation { return; }
                     let Some(results) = results.upgrade() else { return; };
                     clear(&results);
-                    results.append(&heading(&format!("Bugs — {name}")));
+                    let (card, content) = widget_card();
+                    content.append(&heading(&name));
+                    if !date.is_empty() { note(&content, &format!("Release date: {date}")); }
                     match result {
-                        Ok(items) => issues(&results, &items, &open),
-                        Err(error) => note(&results, &format!("Could not load bugs: {error}")),
+                        Ok(items) => {
+                            note(&content, &format!("{} bugs{}", items.len(), if items.len() >= 500 { " (first 500)" } else { "" }));
+                            issues(&content, &items, &open, false);
+                        }
+                        Err(error) => note(&content, &format!("Could not load bugs: {error}")),
                     }
+                    results.append(&card);
                 });
             });
             list.append(&row);
         }
-        container.append(&list);
-        container.append(&results);
+        versions.append(&list);
     });
 }
-
