@@ -51,7 +51,8 @@ fn note(container: &gtk::Box, text: &str) {
 fn issue_list(items: &[Issue], open: &OpenIssue) -> gtk::ListBox {
     let list = gtk::ListBox::new();
     list.set_selection_mode(gtk::SelectionMode::None);
-    list.add_css_class("navigation-sidebar");
+    list.set_show_separators(true);
+    list.set_activate_on_single_click(true);
     let keys: Vec<_> = items.iter().map(|issue| issue.key.clone()).collect();
     for issue in items {
         let row = gtk::ListBoxRow::new();
@@ -78,7 +79,8 @@ fn issue_list(items: &[Issue], open: &OpenIssue) -> gtk::ListBox {
         summary.set_ellipsize(gtk::pango::EllipsizeMode::End);
         summary.set_tooltip_text(Some(&issue.summary));
         line.append(&summary);
-        let details = [issue.assignee.as_str(), &issue.fix_versions.join(", ")]
+        let fix_versions = issue.fix_versions.join(", ");
+        let details = [issue.assignee.as_str(), fix_versions.as_str()]
             .into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         if !details.is_empty() {
             let meta = gtk::Label::new(Some(&details));
@@ -107,14 +109,14 @@ fn issues(container: &gtk::Box, items: &[Issue], open: &OpenIssue, preview: bool
         let remaining = issue_list(&items[count..], open);
         remaining.set_visible(false);
         container.append(&remaining);
-        let toggle = gtk::Button::with_label(&format!("Show all {} issues", items.len()));
+        let expand_label = if items.len() >= 500 { "Show first 500 issues".to_owned() } else { format!("Show all {} issues", items.len()) };
+        let toggle = gtk::Button::with_label(&expand_label);
         toggle.add_css_class("flat");
-        let total = items.len();
         toggle.connect_clicked(move |button| {
             let expanded = !remaining.is_visible();
             remaining.set_visible(expanded);
             if expanded { button.set_label("Show fewer issues"); }
-            else { button.set_label(&format!("Show all {total} issues")); }
+            else { button.set_label(&expand_label); }
         });
         container.append(&toggle);
     }
