@@ -1,7 +1,7 @@
 use std::{cell::{Cell, RefCell}, rc::Rc, sync::mpsc, thread, time::Duration};
 use adw::prelude::*;
 use gtk::glib;
-use crate::{dashboards::{self, Dashboard, Gadget, Release}, jira::{Credentials, Issue, JiraClient, StatusCategory}, preferences};
+use crate::{dashboards::{self, Dashboard, Gadget, Release}, jira::{Credentials, Issue, JiraClient, StatusCategory}};
 
 const PAGE_PREFIX: &str = "jira-dashboard-";
 pub(crate) const RELEASES_PAGE: &str = "jira-releases";
