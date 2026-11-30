@@ -935,6 +935,29 @@ fn build_ui(app: &adw::Application) {
             }));
         });
     }
+    {
+        let projects = ui.sidebar_projects.downgrade();
+        let releases = ui.sidebar_releases.downgrade();
+        let dashboards = ui.sidebar_dashboards.downgrade();
+        let board = ui.board_tab.clone();
+        ui.tabs.connect_selected_page_notify(move |tabs| {
+            let selected = tabs.selected_page();
+            let is_board = selected.as_ref() == Some(&board);
+            let name = selected.map(|page| page.child().widget_name());
+            if let Some(projects) = projects.upgrade() {
+                if is_board { projects.remove_css_class("workspace-inactive"); }
+                else { projects.add_css_class("workspace-inactive"); }
+            }
+            if let Some(releases) = releases.upgrade() {
+                if name.as_deref() == Some(crate::dashboard_ui::RELEASES_PAGE) {
+                    releases.add_css_class("workspace-selected");
+                } else { releases.remove_css_class("workspace-selected"); }
+            }
+            if let Some(dashboards) = dashboards.upgrade() {
+                update_dashboard_selection(&dashboards, name.as_deref());
+            }
+        });
+    }
     watch_detail_resize(&ui);
     install_issue_swipe(&ui);
     install_mouse_history_buttons(&ui);
@@ -2290,6 +2313,18 @@ fn open_saved_dashboard(ui: &Ui, dashboard: crate::dashboards::Dashboard) {
     }));
 }
 
+fn update_dashboard_selection(sidebar: &gtk::Box, selected: Option<&str>) {
+    let mut child = sidebar.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        if let Some(button) = widget.first_child().and_then(|w| w.downcast::<gtk::Button>().ok()) {
+            if selected.is_some_and(|name| button.widget_name() == name) {
+                button.add_css_class("workspace-selected");
+            } else { button.remove_css_class("workspace-selected"); }
+        }
+    }
+}
+
 fn render_dashboard_sidebar(ui: &Ui) {
     clear_box(&ui.sidebar_dashboards);
     let (account, generation) = {
@@ -2321,6 +2356,7 @@ fn render_dashboard_sidebar(ui: &Ui) {
         button.add_css_class("sidebar-action");
         button.set_hexpand(true);
         button.set_tooltip_text(Some(&dashboard.name));
+        button.set_widget_name(&crate::dashboard_ui::page_name(&dashboard.id));
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 7);
         content.append(&gtk::Image::from_icon_name("view-grid-symbolic"));
         let name = gtk::Label::new(Some(&dashboard.name));
@@ -2369,6 +2405,8 @@ fn render_dashboard_sidebar(ui: &Ui) {
         row.append(&remove);
         ui.sidebar_dashboards.append(&row);
     }
+    let selected = ui.tabs.selected_page().map(|page| page.child().widget_name());
+    update_dashboard_selection(&ui.sidebar_dashboards, selected.as_deref());
     {
         let ui = ui.clone();
         add.connect_clicked(move |_| {
