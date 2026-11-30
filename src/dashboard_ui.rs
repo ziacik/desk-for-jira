@@ -325,6 +325,7 @@ pub fn show_releases(tabs: &adw::TabView, account: Credentials, mut projects: Ve
     split.set_shrink_start_child(false);
     let versions = gtk::Box::new(gtk::Orientation::Vertical, 10);
     versions.set_width_request(240);
+    versions.set_margin_end(12);
     let results = gtk::Box::new(gtk::Orientation::Vertical, 10);
     results.set_margin_start(12);
     let left = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never)
