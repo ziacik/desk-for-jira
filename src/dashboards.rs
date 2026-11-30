@@ -16,6 +16,7 @@ pub struct Dashboard {
 pub struct Gadget {
     pub title: String,
     pub data: Result<Vec<Issue>, String>,
+    pub column: u64,
 }
 
 #[derive(Debug)]
@@ -132,7 +133,7 @@ pub fn gadgets(client: &JiraClient, dashboard_id: &str) -> Result<Vec<Gadget>> {
         } else {
             Err("This gadget type is not yet supported natively. Open the original dashboard to view it.".to_owned())
         };
-        Gadget { title, data }
+        Gadget { title, data, column: g["position"]["column"].as_u64().unwrap_or(0) }
     }).collect())
 }
 
