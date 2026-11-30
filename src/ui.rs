@@ -43,6 +43,7 @@ struct Ui {
     projects_label: gtk::Label,
     sidebar_projects: gtk::Box,
     sidebar_dashboards: gtk::Box,
+    sidebar_releases: gtk::Button,
     project_filter: Rc<RefCell<Option<String>>>,
     connect_button: gtk::Button,
     disconnect_button: gtk::Button,
@@ -686,6 +687,18 @@ fn build_ui(app: &adw::Application) {
     board_nav.append(&board_menu);
     sidebar_content.append(&board_nav);
     sidebar_content.append(&inbox_button);
+    let sidebar_releases = gtk::Button::new();
+    sidebar_releases.add_css_class("flat");
+    sidebar_releases.add_css_class("sidebar-action");
+    let release_nav = gtk::Box::new(gtk::Orientation::Horizontal, 9);
+    release_nav.append(&gtk::Image::from_icon_name("x-office-calendar-symbolic"));
+    let release_label = gtk::Label::new(Some("Releases"));
+    release_label.set_xalign(0.0);
+    release_label.set_hexpand(true);
+    release_nav.append(&release_label);
+    sidebar_releases.set_child(Some(&release_nav));
+    sidebar_releases.set_visible(false);
+    sidebar_content.append(&sidebar_releases);
 
     let projects_heading = gtk::Label::new(Some("FILTER BY PROJECT"));
     projects_heading.add_css_class("sidebar-eyebrow");
@@ -870,7 +883,7 @@ fn build_ui(app: &adw::Application) {
     let pull_requests = pull_requests::PullRequestsPanel::new(&tabs);
 
     let ui = Ui {
-        window, toast, header_title, spinner, status, projects_label, sidebar_projects, sidebar_dashboards,
+        window, toast, header_title, spinner, status, projects_label, sidebar_projects, sidebar_dashboards, sidebar_releases,
         project_filter: Rc::new(RefCell::new(None)),
         connect_button, disconnect_button, refresh_button,
         manage_projects_button, manage_columns_button, manage_worktree_visibility_button,
@@ -905,6 +918,23 @@ fn build_ui(app: &adw::Application) {
         selected_button: Rc::new(RefCell::new(None)),
         collapsed_columns: Rc::new(RefCell::new(HashSet::new())),
     };
+    {
+        let ui = ui.clone();
+        ui.sidebar_releases.clone().connect_clicked(move |_| {
+            let (account, projects, generation) = {
+                let state = ui.state.borrow();
+                (state.account.clone(), state.projects.iter().map(|p| p.key.clone()).collect::<Vec<_>>(), state.generation)
+            };
+            let Some(account) = account.filter(|a| a.mode == AuthMode::Cloud) else { return; };
+            let state = ui.state.clone();
+            let events = ui.events.clone();
+            crate::dashboard_ui::show_releases(&ui.tabs, account, projects, Rc::new(move |key| {
+                if state.borrow().generation == generation {
+                    let _ = events.send(Event::OpenLinkedIssue(key.to_owned()));
+                }
+            }));
+        });
+    }
     watch_detail_resize(&ui);
     install_issue_swipe(&ui);
     install_mouse_history_buttons(&ui);
@@ -1505,6 +1535,7 @@ fn wire_actions(ui: &Ui, state: &Rc<RefCell<State>>, sender: &Sender<Event>) {
             };
             crate::dashboard_ui::close(&ui.tabs);
             clear_box(&ui.sidebar_dashboards);
+            ui.sidebar_releases.set_visible(false);
             ui.restoring_view.set(true);
             set_busy(&ui, &state, false);
             ui.transition_busy.set(false);
@@ -2092,6 +2123,7 @@ fn handle_event(ui: &Ui, state: &Rc<RefCell<State>>, sender: &Sender<Event>, eve
 fn start_refresh(ui: &Ui, state: &Rc<RefCell<State>>, sender: &Sender<Event>, account: Credentials, save: bool) {
     crate::dashboard_ui::close(&ui.tabs);
     clear_box(&ui.sidebar_dashboards);
+    ui.sidebar_releases.set_visible(false);
     ui.transition_busy.set(false);
     let id = {
         let mut s = state.borrow_mut();
@@ -2244,14 +2276,14 @@ fn start_board_load(ui: &Ui, state: &Rc<RefCell<State>>, sender: &Sender<Event>)
 }
 
 fn open_saved_dashboard(ui: &Ui, dashboard: crate::dashboards::Dashboard) {
-    let (account, projects, generation) = {
+    let (account, generation) = {
         let state = ui.state.borrow();
-        (state.account.clone(), state.projects.iter().map(|p| p.key.clone()).collect::<Vec<_>>(), state.generation)
+        (state.account.clone(), state.generation)
     };
     let Some(account) = account else { return; };
     let state = ui.state.clone();
     let events = ui.events.clone();
-    crate::dashboard_ui::show(&ui.tabs, account, projects, dashboard, Rc::new(move |key| {
+    crate::dashboard_ui::show(&ui.tabs, account, dashboard, Rc::new(move |key| {
         if state.borrow().generation == generation {
             let _ = events.send(Event::OpenLinkedIssue(key.to_owned()));
         }
@@ -2264,6 +2296,7 @@ fn render_dashboard_sidebar(ui: &Ui) {
         let state = ui.state.borrow();
         (state.account.clone(), state.generation)
     };
+    ui.sidebar_releases.set_visible(account.as_ref().is_some_and(|a| a.mode == AuthMode::Cloud));
     let Some(account) = account.filter(|a| a.mode == AuthMode::Cloud) else { return; };
     let saved = match preferences::load_dashboards(&account.base_url) {
         Ok(saved) => saved,
