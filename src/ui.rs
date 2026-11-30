@@ -42,6 +42,9 @@ struct Ui {
     status: gtk::Label,
     projects_label: gtk::Label,
     sidebar_projects: gtk::Box,
+    sidebar_dashboards: gtk::Box,
+    sidebar_releases: gtk::Button,
+    releases_view: Rc<RefCell<Option<crate::dashboard_ui::ReleasesView>>>,
     project_filter: Rc<RefCell<Option<String>>>,
     connect_button: gtk::Button,
     disconnect_button: gtk::Button,
@@ -665,11 +668,17 @@ fn build_ui(app: &adw::Application) {
     sidebar.append(&sidebar_toolbar);
     let board_nav = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     board_nav.add_css_class("sidebar-current");
-    board_nav.append(&gtk::Image::from_icon_name("view-grid-symbolic"));
+    let board_button = gtk::Button::new();
+    board_button.add_css_class("flat");
+    board_button.set_hexpand(true);
+    let board_button_content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    board_button_content.append(&gtk::Image::from_icon_name("view-grid-symbolic"));
     let nav_label = gtk::Label::new(Some("Unified board"));
     nav_label.set_xalign(0.0);
     nav_label.set_hexpand(true);
-    board_nav.append(&nav_label);
+    board_button_content.append(&nav_label);
+    board_button.set_child(Some(&board_button_content));
+    board_nav.append(&board_button);
     // All board-level settings live in one contextual menu next to Unified board.
     let board_menu = gtk::MenuButton::new();
     board_menu.set_icon_name("emblem-system-symbolic");
@@ -679,6 +688,18 @@ fn build_ui(app: &adw::Application) {
     board_nav.append(&board_menu);
     sidebar_content.append(&board_nav);
     sidebar_content.append(&inbox_button);
+    let sidebar_releases = gtk::Button::new();
+    sidebar_releases.add_css_class("flat");
+    sidebar_releases.add_css_class("sidebar-action");
+    let release_nav = gtk::Box::new(gtk::Orientation::Horizontal, 9);
+    release_nav.append(&gtk::Image::from_icon_name("x-office-calendar-symbolic"));
+    let release_label = gtk::Label::new(Some("Releases"));
+    release_label.set_xalign(0.0);
+    release_label.set_hexpand(true);
+    release_nav.append(&release_label);
+    sidebar_releases.set_child(Some(&release_nav));
+    sidebar_releases.set_visible(false);
+    sidebar_content.append(&sidebar_releases);
 
     let projects_heading = gtk::Label::new(Some("FILTER BY PROJECT"));
     projects_heading.add_css_class("sidebar-eyebrow");
@@ -688,6 +709,8 @@ fn build_ui(app: &adw::Application) {
     let sidebar_projects = gtk::Box::new(gtk::Orientation::Vertical, 2);
     sidebar_projects.add_css_class("sidebar-projects");
     sidebar_content.append(&sidebar_projects);
+    let sidebar_dashboards = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    sidebar_content.append(&sidebar_dashboards);
 
     let board_popover = gtk::Popover::new();
     let settings_actions = gtk::Box::new(gtk::Orientation::Vertical, 5);
@@ -786,6 +809,24 @@ fn build_ui(app: &adw::Application) {
     tabs.set_vexpand(true);
     let board_tab = tabs.append(&inner_split);
     board_tab.set_title("Board");
+    {
+        let tabs = tabs.clone();
+        let board_tab = board_tab.clone();
+        board_button.connect_clicked(move |_| tabs.set_selected_page(&board_tab));
+    }
+    {
+        let board_nav = board_nav.downgrade();
+        let board_tab = board_tab.clone();
+        tabs.connect_selected_page_notify(move |tabs| {
+            if let Some(board_nav) = board_nav.upgrade() {
+                if tabs.selected_page().as_ref() == Some(&board_tab) {
+                    board_nav.add_css_class("sidebar-current");
+                } else {
+                    board_nav.remove_css_class("sidebar-current");
+                }
+            }
+        });
+    }
     tabs.connect_close_page({
         let board_tab = board_tab.clone();
         move |view, page| {
@@ -843,8 +884,9 @@ fn build_ui(app: &adw::Application) {
     let pull_requests = pull_requests::PullRequestsPanel::new(&tabs);
 
     let ui = Ui {
-        window, toast, header_title, spinner, status, projects_label, sidebar_projects,
+        window, toast, header_title, spinner, status, projects_label, sidebar_projects, sidebar_dashboards, sidebar_releases,
         project_filter: Rc::new(RefCell::new(None)),
+        releases_view: Rc::new(RefCell::new(None)),
         connect_button, disconnect_button, refresh_button,
         manage_projects_button, manage_columns_button, manage_worktree_visibility_button,
         palette_button, worktrees_button, activity_button, pr_review_button,
@@ -878,6 +920,60 @@ fn build_ui(app: &adw::Application) {
         selected_button: Rc::new(RefCell::new(None)),
         collapsed_columns: Rc::new(RefCell::new(HashSet::new())),
     };
+    {
+        let ui = ui.clone();
+        ui.sidebar_releases.clone().connect_clicked(move |_| {
+            let (account, projects, generation) = {
+                let state = ui.state.borrow();
+                (state.account.clone(), release_projects(&ui, &state), state.generation)
+            };
+            let Some(account) = account.filter(|a| a.mode == AuthMode::Cloud) else { return; };
+            let state = ui.state.clone();
+            let events = ui.events.clone();
+            crate::dashboard_ui::show_releases(&ui.tabs, account, projects, Rc::new(move |key| {
+                if state.borrow().generation == generation {
+                    let _ = events.send(Event::OpenLinkedIssue(key.to_owned()));
+                }
+            }), &ui.releases_view);
+        });
+    }
+    {
+        let projects = ui.sidebar_projects.downgrade();
+        let projects_heading = projects_heading.downgrade();
+        let releases = ui.sidebar_releases.downgrade();
+        let dashboards = ui.sidebar_dashboards.downgrade();
+        let board = ui.board_tab.clone();
+        ui.tabs.connect_selected_page_notify(move |tabs| {
+            let selected = tabs.selected_page();
+            let is_board = selected.as_ref() == Some(&board);
+            let name = selected.map(|page| page.child().widget_name());
+            // Unified board and Releases share the same project filter.
+            // Imported Jira dashboards retain their own gadget configuration.
+            let show_project_filter = is_board || name.as_deref() == Some(crate::dashboard_ui::RELEASES_PAGE);
+            if let Some(projects) = projects.upgrade() {
+                projects.set_visible(show_project_filter);
+            }
+            if let Some(heading) = projects_heading.upgrade() {
+                heading.set_visible(show_project_filter);
+            }
+            if let Some(releases) = releases.upgrade() {
+                if name.as_deref() == Some(crate::dashboard_ui::RELEASES_PAGE) {
+                    releases.add_css_class("workspace-selected");
+                } else { releases.remove_css_class("workspace-selected"); }
+            }
+            if let Some(dashboards) = dashboards.upgrade() {
+                update_dashboard_selection(&dashboards, name.as_deref());
+            }
+        });
+    }
+    {
+        let releases_view = ui.releases_view.clone();
+        ui.tabs.connect_page_detached(move |_, page, _| {
+            if page.child().widget_name() == crate::dashboard_ui::RELEASES_PAGE {
+                releases_view.borrow_mut().take();
+            }
+        });
+    }
     watch_detail_resize(&ui);
     install_issue_swipe(&ui);
     install_mouse_history_buttons(&ui);
@@ -1476,6 +1572,9 @@ fn wire_actions(ui: &Ui, state: &Rc<RefCell<State>>, sender: &Sender<Event>) {
                 s.active_sprint_only = false;
                 s.generation
             };
+            crate::dashboard_ui::close(&ui.tabs);
+            clear_box(&ui.sidebar_dashboards);
+            ui.sidebar_releases.set_visible(false);
             ui.restoring_view.set(true);
             set_busy(&ui, &state, false);
             ui.transition_busy.set(false);
@@ -1694,6 +1793,7 @@ fn handle_event(ui: &Ui, state: &Rc<RefCell<State>>, sender: &Sender<Event>, eve
                     ui.manage_worktree_visibility_button.set_sensitive(false);
                     ui.header_title.set_subtitle(&loaded.user);
                     update_project_label(ui, state);
+                    render_dashboard_sidebar(ui);
                     update_inbox_count(ui);
                     ui.inbox_polling.set(false);
                     ui.restoring_view.set(false);
@@ -2060,6 +2160,9 @@ fn handle_event(ui: &Ui, state: &Rc<RefCell<State>>, sender: &Sender<Event>, eve
 }
 
 fn start_refresh(ui: &Ui, state: &Rc<RefCell<State>>, sender: &Sender<Event>, account: Credentials, save: bool) {
+    crate::dashboard_ui::close(&ui.tabs);
+    clear_box(&ui.sidebar_dashboards);
+    ui.sidebar_releases.set_visible(false);
     ui.transition_busy.set(false);
     let id = {
         let mut s = state.borrow_mut();
@@ -2211,6 +2314,164 @@ fn start_board_load(ui: &Ui, state: &Rc<RefCell<State>>, sender: &Sender<Event>)
     });
 }
 
+fn open_saved_dashboard(ui: &Ui, dashboard: crate::dashboards::Dashboard) {
+    let (account, generation) = {
+        let state = ui.state.borrow();
+        (state.account.clone(), state.generation)
+    };
+    let Some(account) = account else { return; };
+    let state = ui.state.clone();
+    let events = ui.events.clone();
+    crate::dashboard_ui::show(&ui.tabs, account, dashboard, Rc::new(move |key| {
+        if state.borrow().generation == generation {
+            let _ = events.send(Event::OpenLinkedIssue(key.to_owned()));
+        }
+    }));
+}
+
+fn update_dashboard_selection(sidebar: &gtk::Box, selected: Option<&str>) {
+    let mut child = sidebar.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        if let Some(button) = widget.first_child().and_then(|w| w.downcast::<gtk::Button>().ok()) {
+            if selected.is_some_and(|name| button.widget_name() == name) {
+                button.add_css_class("workspace-selected");
+            } else { button.remove_css_class("workspace-selected"); }
+        }
+    }
+}
+
+fn render_dashboard_sidebar(ui: &Ui) {
+    clear_box(&ui.sidebar_dashboards);
+    let (account, generation) = {
+        let state = ui.state.borrow();
+        (state.account.clone(), state.generation)
+    };
+    ui.sidebar_releases.set_visible(account.as_ref().is_some_and(|a| a.mode == AuthMode::Cloud));
+    let Some(account) = account.filter(|a| a.mode == AuthMode::Cloud) else { return; };
+    let saved = match preferences::load_dashboards(&account.base_url) {
+        Ok(saved) => saved,
+        Err(error) => { show_error(ui, &format!("Could not load dashboards: {error}")); return; }
+    };
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let title = gtk::Label::new(Some("DASHBOARDS"));
+    title.add_css_class("sidebar-eyebrow");
+    title.set_xalign(0.0);
+    title.set_hexpand(true);
+    let add = gtk::Button::from_icon_name("list-add-symbolic");
+    add.add_css_class("flat");
+    add.set_tooltip_text(Some("Add dashboard"));
+    header.append(&title);
+    header.append(&add);
+    ui.sidebar_dashboards.append(&header);
+
+    for dashboard in &saved {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let button = gtk::Button::new();
+        button.add_css_class("flat");
+        button.add_css_class("sidebar-action");
+        button.set_hexpand(true);
+        button.set_tooltip_text(Some(&dashboard.name));
+        button.set_widget_name(&crate::dashboard_ui::page_name(&dashboard.id));
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+        content.append(&gtk::Image::from_icon_name("view-grid-symbolic"));
+        let name = gtk::Label::new(Some(&dashboard.name));
+        name.set_xalign(0.0);
+        name.set_hexpand(true);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        content.append(&name);
+        button.set_child(Some(&content));
+        let remove = gtk::Button::from_icon_name("list-remove-symbolic");
+        remove.add_css_class("flat");
+        remove.set_tooltip_text(Some("Remove saved dashboard (locally only)"));
+        {
+            let ui = ui.clone();
+            let site = account.base_url.clone();
+            let id = dashboard.id.clone();
+            button.connect_clicked(move |_| {
+                if ui.state.borrow().generation != generation { return; }
+                match preferences::load_dashboards(&site) {
+                    Ok(saved) => if let Some(dashboard) = saved.into_iter().find(|d| d.id == id) {
+                        open_saved_dashboard(&ui, dashboard);
+                    },
+                    Err(error) => show_error(&ui, &error.to_string()),
+                }
+            });
+        }
+        {
+            let ui = ui.clone();
+            let site = account.base_url.clone();
+            let id = dashboard.id.clone();
+            remove.connect_clicked(move |_| {
+                if ui.state.borrow().generation != generation { return; }
+                let result = preferences::load_dashboards(&site).and_then(|mut saved| {
+                    saved.retain(|d| d.id != id);
+                    preferences::save_dashboards(&site, &saved)
+                });
+                match result {
+                    Ok(()) => {
+                        crate::dashboard_ui::close_one(&ui.tabs, &id);
+                        render_dashboard_sidebar(&ui);
+                    }
+                    Err(error) => show_error(&ui, &error.to_string()),
+                }
+            });
+        }
+        row.append(&button);
+        row.append(&remove);
+        ui.sidebar_dashboards.append(&row);
+    }
+    let selected = ui.tabs.selected_page().map(|page| page.child().widget_name());
+    update_dashboard_selection(&ui.sidebar_dashboards, selected.as_deref());
+    {
+        let ui = ui.clone();
+        add.connect_clicked(move |_| {
+            if ui.state.borrow().generation != generation { return; }
+            let site = account.base_url.clone();
+            let saved = match preferences::load_dashboards(&site) {
+                Ok(saved) => saved,
+                Err(error) => { show_error(&ui, &error.to_string()); return; }
+            };
+            let callback_ui = ui.clone();
+            crate::dashboard_ui::add_dialog(&ui.window, account.clone(), saved, Rc::new(move |dashboard| {
+                if callback_ui.state.borrow().generation != generation { return false; }
+                let result = preferences::load_dashboards(&site).and_then(|mut saved| {
+                    if let Some(existing) = saved.iter().find(|d| d.id == dashboard.id) {
+                        return Ok(existing.clone());
+                    }
+                    saved.push(dashboard.clone());
+                    preferences::save_dashboards(&site, &saved)?;
+                    Ok(dashboard)
+                });
+                match result {
+                    Ok(dashboard) => {
+                        render_dashboard_sidebar(&callback_ui);
+                        open_saved_dashboard(&callback_ui, dashboard);
+                        true
+                    }
+                    Err(error) => {
+                        show_error(&callback_ui, &error.to_string());
+                        false
+                    }
+                }
+            }));
+        });
+    }
+}
+
+fn release_projects(ui: &Ui, state: &State) -> Vec<String> {
+    let filter = ui.project_filter.borrow();
+    state.settings.projects.iter()
+        .filter(|key| filter.as_ref().is_none_or(|selected| selected == *key))
+        .cloned().collect()
+}
+
+fn update_releases_filter(ui: &Ui, state: &State) {
+    if let Some(view) = ui.releases_view.borrow().as_ref() {
+        view.set_projects(release_projects(ui, state));
+    }
+}
+
 fn update_project_label(ui: &Ui, state: &Rc<RefCell<State>>) {
     let projects = state.borrow().settings.projects.clone();
     clear_box(&ui.sidebar_projects);
@@ -2225,6 +2486,7 @@ fn update_project_label(ui: &Ui, state: &Rc<RefCell<State>>) {
             save_view(ui, &state.borrow());
         }
     }
+    update_releases_filter(ui, &state.borrow());
     if projects.is_empty() {
         ui.projects_label.set_text("Choose projects to get started");
         let label = gtk::Label::new(Some("No projects yet"));
@@ -2258,6 +2520,7 @@ fn update_project_label(ui: &Ui, state: &Rc<RefCell<State>>) {
                 *ui.project_filter.borrow_mut() = None;
                 save_view(&ui, &state.borrow());
                 render_board(&ui, &state.borrow());
+                update_releases_filter(&ui, &state.borrow());
             }
         });
     }
@@ -2287,6 +2550,7 @@ fn update_project_label(ui: &Ui, state: &Rc<RefCell<State>>) {
                     *ui.project_filter.borrow_mut() = Some(project.clone());
                     save_view(&ui, &state.borrow());
                     render_board(&ui, &state.borrow());
+                    update_releases_filter(&ui, &state.borrow());
                 }
             });
         }
