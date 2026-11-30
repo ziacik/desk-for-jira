@@ -8,8 +8,6 @@ use crate::jira::{Issue, JiraClient};
 pub struct Dashboard {
     pub id: String,
     pub name: String,
-    #[serde(default)]
-    pub project: String,
 }
 
 #[derive(Debug)]
@@ -21,6 +19,7 @@ pub struct Gadget {
 
 #[derive(Debug)]
 pub struct Release {
+    pub project: String,
     pub id: String,
     pub name: String,
     pub date: String,
@@ -35,7 +34,6 @@ fn dashboard(value: &Value) -> Option<Dashboard> {
     Some(Dashboard {
         id: id(value.get("id")?)?,
         name: value.get("name")?.as_str()?.to_owned(),
-        project: String::new(),
     })
 }
 
@@ -143,12 +141,18 @@ pub fn releases(client: &JiraClient, project: &str) -> Result<Vec<Release>> {
     let mut versions: Vec<_> = response.as_array().context("Invalid project versions response")?.iter()
         .filter(|v| v["released"].as_bool() == Some(false) && v["archived"].as_bool() != Some(true))
         .filter_map(|v| Some(Release {
+            project: project.to_owned(),
             id: id(&v["id"])?,
             name: v["name"].as_str()?.to_owned(),
             date: v["releaseDate"].as_str().unwrap_or("").to_owned(),
         })).collect();
-    versions.sort_by(|a, b| (a.date.is_empty(), &a.date, &a.name).cmp(&(b.date.is_empty(), &b.date, &b.name)));
+    sort_releases(&mut versions);
     Ok(versions)
+}
+
+pub fn sort_releases(versions: &mut [Release]) {
+    versions.sort_by(|a, b| (a.date.is_empty(), &a.date, &a.project, &a.name)
+        .cmp(&(b.date.is_empty(), &b.date, &b.project, &b.name)));
 }
 
 fn release_bugs_jql(version: &str, mine: bool, open_only: bool) -> Result<String> {
@@ -168,6 +172,17 @@ pub fn release_bugs(client: &JiraClient, version: &str, mine: bool, open_only: b
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn release_sort_combines_projects_by_date_with_undated_last() {
+        let make = |project: &str, date: &str| Release {
+            project: project.to_owned(), id: "1".to_owned(), name: "Version".to_owned(), date: date.to_owned(),
+        };
+        let mut versions = vec![make("ART", ""), make("AFB", "2026-12-20"), make("ART", "2026-12-10")];
+        sort_releases(&mut versions);
+        assert_eq!(versions.iter().map(|v| v.date.as_str()).collect::<Vec<_>>(),
+            vec!["2026-12-10", "2026-12-20", ""]);
+    }
 
     #[test]
     fn release_filters_use_jira_identity_and_status_category() {
