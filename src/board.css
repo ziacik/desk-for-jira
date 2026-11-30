@@ -1484,8 +1484,3 @@ button.sidebar-action.workspace-selected {
   background-color: alpha(#4679eb, 0.105);
   color: @window_fg_color;
 }
-.sidebar-projects.workspace-inactive button.sidebar-project-filter:checked {
-  background-color: transparent;
-  font-weight: 550;
-}
-.sidebar-projects.workspace-inactive .project-filter-check { opacity: 0; }
