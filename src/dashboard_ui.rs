@@ -294,10 +294,29 @@ pub fn show(tabs: &adw::TabView, account: Credentials, dashboard: Dashboard, ope
     view.render();
 }
 
-pub fn show_releases(tabs: &adw::TabView, account: Credentials, mut projects: Vec<String>, open: OpenIssue) {
+#[derive(Clone)]
+pub struct ReleasesView {
+    projects: Rc<RefCell<Vec<String>>>,
+    load: Rc<dyn Fn()>,
+}
+
+impl ReleasesView {
+    pub fn set_projects(&self, mut projects: Vec<String>) {
+        projects.sort();
+        projects.dedup();
+        if *self.projects.borrow() == projects { return; }
+        *self.projects.borrow_mut() = projects;
+        (self.load)();
+    }
+}
+
+pub fn show_releases(tabs: &adw::TabView, account: Credentials, mut projects: Vec<String>, open: OpenIssue,
+    controller: &RefCell<Option<ReleasesView>>,
+) {
     if let Some(page) = (0..tabs.n_pages()).map(|i| tabs.nth_page(i))
         .find(|page| page.child().widget_name() == RELEASES_PAGE) {
         tabs.set_selected_page(&page);
+        if let Some(view) = controller.borrow().as_ref() { view.set_projects(projects); }
         return;
     }
     projects.sort();
@@ -309,10 +328,6 @@ pub fn show_releases(tabs: &adw::TabView, account: Credentials, mut projects: Ve
     title.add_css_class("title-1");
     title.set_hexpand(true);
     header.append(&title);
-    let names: Vec<_> = projects.iter().map(String::as_str).collect();
-    let selector = gtk::DropDown::from_strings(&names);
-    selector.set_tooltip_text(Some("Jira project"));
-    header.append(&selector);
     let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
     refresh.add_css_class("flat");
     refresh.set_tooltip_text(Some("Refresh releases"));
@@ -338,40 +353,32 @@ pub fn show_releases(tabs: &adw::TabView, account: Credentials, mut projects: Ve
     let page = tabs.append(&root);
     page.set_title("Releases");
     tabs.set_selected_page(&page);
-    let saved = preferences::load_release_project(&account.base_url).unwrap_or_default();
-    if let Some(index) = projects.iter().position(|p| p == &saved) { selector.set_selected(index as u32); }
+    let projects = Rc::new(RefCell::new(projects));
     let request = Rc::new(Cell::new(0u64));
     let filters = Rc::new(Cell::new((false, false)));
-    let load: Rc<dyn Fn(u32)> = {
+    let load: Rc<dyn Fn()> = {
         let versions = versions.downgrade();
         let results = results.downgrade();
-        Rc::new(move |index| {
+        let projects = projects.clone();
+        Rc::new(move || {
             let (Some(versions), Some(results)) = (versions.upgrade(), results.upgrade()) else { return; };
             request.set(request.get().wrapping_add(1));
             clear(&versions);
             clear(&results);
-            let Some(project) = projects.get(index as usize) else {
-                note(&versions, "No accessible projects.");
+            let projects = projects.borrow().clone();
+            if projects.is_empty() {
+                note(&versions, "No projects selected. Configure projects on the unified board.");
                 return;
-            };
-            if let Err(error) = preferences::save_release_project(&account.base_url, project) {
-                note(&results, &format!("Could not remember project: {error}"));
             }
-            load_releases(&versions, &results, &account, project, &open, &request, &filters);
+            load_releases(&versions, &results, &account, projects, &open, &request, &filters);
         })
     };
     {
         let load = load.clone();
-        selector.connect_selected_notify(move |selector| load(selector.selected()));
+        refresh.connect_clicked(move |_| load());
     }
-    {
-        let load = load.clone();
-        let selector = selector.downgrade();
-        refresh.connect_clicked(move |_| {
-            if let Some(selector) = selector.upgrade() { load(selector.selected()); }
-        });
-    }
-    load(selector.selected());
+    *controller.borrow_mut() = Some(ReleasesView { projects, load: load.clone() });
+    load();
 }
 
 pub fn add_dialog(parent: &impl IsA<gtk::Window>, account: Credentials, saved: Vec<Dashboard>, add_dashboard: Rc<dyn Fn(Dashboard) -> bool>) {
@@ -616,14 +623,14 @@ fn render_release_bugs(
 }
 
 fn load_releases(
-    versions: &gtk::Box, results: &gtk::Box, account: &Credentials, project: &str,
+    versions: &gtk::Box, results: &gtk::Box, account: &Credentials, projects: Vec<String>,
     open: &OpenIssue, request: &Rc<Cell<u64>>, filters: &Rc<Cell<(bool, bool)>>,
 ) {
     versions.append(&heading("Unreleased versions"));
     note(versions, "Loading releases…");
     note(results, "Select a version to see its bugs.");
     let account = account.clone();
-    let project = project.to_owned();
+    let multiple_projects = projects.len() > 1;
     let versions = versions.downgrade();
     let results = results.downgrade();
     let worker_account = account.clone();
@@ -631,16 +638,32 @@ fn load_releases(
     let request = request.clone();
     let filters = filters.clone();
     let generation = request.get();
-    background(move || dashboards::releases(&JiraClient::new(worker_account)?, &project), move |result| {
+    background(move || {
+        let client = JiraClient::new(worker_account)?;
+        let mut releases = Vec::new();
+        let mut errors = Vec::new();
+        for project in projects {
+            match dashboards::releases(&client, &project) {
+                Ok(items) => releases.extend(items),
+                Err(error) => errors.push(format!("{project}: {error}")),
+            }
+        }
+        dashboards::sort_releases(&mut releases);
+        Ok((releases, errors))
+    }, move |result| {
         if request.get() != generation { return; }
         let Some(versions) = versions.upgrade() else { return; };
         clear(&versions);
         versions.append(&heading("Unreleased versions"));
-        let releases = match result {
-            Ok(releases) => releases,
+        let (releases, errors) = match result {
+            Ok(data) => data,
             Err(error) => { note(&versions, &format!("Could not load releases: {error}")); return; }
         };
-        if releases.is_empty() { note(&versions, "No unreleased versions."); return; }
+        for error in &errors { note(&versions, &format!("Could not load {error}")); }
+        if releases.is_empty() {
+            if errors.is_empty() { note(&versions, "No unreleased versions."); }
+            return;
+        }
         let today = glib::DateTime::now_local().ok()
             .and_then(|date| date.format("%Y-%m-%d").ok()).map(|date| date.to_string());
         let next_date = today.as_ref().and_then(|today| releases.iter()
@@ -652,12 +675,13 @@ fn load_releases(
         list.set_selection_mode(gtk::SelectionMode::Single);
         list.set_activate_on_single_click(true);
         let mut initial = None;
-        for (index, Release { id, name, date }) in releases.into_iter().enumerate() {
+        for (index, Release { project, id, name, date }) in releases.into_iter().enumerate() {
             let overdue = today.as_ref().is_some_and(|today| !date.is_empty() && date.as_str() < today.as_str());
             let next = next_date.as_ref() == Some(&date);
             if next && initial.is_none() { initial = Some(index as i32); }
             let row = adw::ActionRow::builder().title(&name).activatable(true).build();
             row.set_use_markup(false);
+            if multiple_projects { row.set_subtitle(&project); }
             let suffix = gtk::Box::new(gtk::Orientation::Vertical, 3);
             suffix.set_valign(gtk::Align::Center);
             let date_text = label(&date_label(&date));
@@ -683,7 +707,8 @@ fn load_releases(
             row.connect_activated(move |_| {
                 if request.get() != generation { return; }
                 let Some(results) = results.upgrade() else { return; };
-                render_release_bugs(&results, account.clone(), id.clone(), name.clone(), date.clone(),
+                let title = if multiple_projects { format!("{project} · {name}") } else { name.clone() };
+                render_release_bugs(&results, account.clone(), id.clone(), title, date.clone(),
                     open.clone(), request.clone(), generation, filters.clone());
             });
             list.append(&row);
