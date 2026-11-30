@@ -544,11 +544,19 @@ fn release_table(items: &[Issue], open: &OpenIssue) -> gtk::Box {
     table
 }
 
-fn render_release_bugs(
-    results: &gtk::Box, account: Credentials, id: String, name: String, date: String,
-    open: OpenIssue, project_request: Rc<Cell<u64>>, generation: u64,
+struct ReleaseBugQuery {
+    account: Credentials,
+    id: String,
+    name: String,
+    date: String,
+    open: OpenIssue,
+    project_request: Rc<Cell<u64>>,
+    generation: u64,
     filters: Rc<Cell<(bool, bool)>>,
-) {
+}
+
+fn render_release_bugs(results: &gtk::Box, query: ReleaseBugQuery) {
+    let ReleaseBugQuery { account, id, name, date, open, project_request, generation, filters } = query;
     clear(results);
     let (card, content) = widget_card();
     let title = heading(&name);
@@ -708,8 +716,10 @@ fn load_releases(
                 if request.get() != generation { return; }
                 let Some(results) = results.upgrade() else { return; };
                 let title = if multiple_projects { format!("{project} · {name}") } else { name.clone() };
-                render_release_bugs(&results, account.clone(), id.clone(), title, date.clone(),
-                    open.clone(), request.clone(), generation, filters.clone());
+                render_release_bugs(&results, ReleaseBugQuery {
+                    account: account.clone(), id: id.clone(), name: title, date: date.clone(),
+                    open: open.clone(), project_request: request.clone(), generation, filters: filters.clone(),
+                });
             });
             list.append(&row);
         }
