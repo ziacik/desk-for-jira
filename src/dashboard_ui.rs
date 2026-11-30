@@ -1,10 +1,10 @@
 use std::{cell::{Cell, RefCell}, rc::Rc, sync::mpsc, thread, time::Duration};
 use adw::prelude::*;
 use gtk::glib;
-use crate::{dashboards::{self, Dashboard, Gadget, Release}, jira::{Credentials, Issue, JiraClient}, preferences};
+use crate::{dashboards::{self, Dashboard, Gadget, Release}, jira::{Credentials, Issue, JiraClient, StatusCategory}, preferences};
 
 const PAGE_PREFIX: &str = "jira-dashboard-";
-const RELEASES_PAGE: &str = "jira-releases";
+pub(crate) const RELEASES_PAGE: &str = "jira-releases";
 type OpenIssue = Rc<dyn Fn(&str)>;
 
 fn background<T: Send + 'static>(
@@ -122,7 +122,7 @@ fn issues(container: &gtk::Box, items: &[Issue], open: &OpenIssue, preview: bool
     }
 }
 
-fn page_name(id: &str) -> String { format!("{PAGE_PREFIX}{id}") }
+pub(crate) fn page_name(id: &str) -> String { format!("{PAGE_PREFIX}{id}") }
 
 fn existing(tabs: &adw::TabView, id: &str) -> Option<adw::TabPage> {
     let name = page_name(id);
@@ -340,6 +340,7 @@ pub fn show_releases(tabs: &adw::TabView, account: Credentials, mut projects: Ve
     let saved = preferences::load_release_project(&account.base_url).unwrap_or_default();
     if let Some(index) = projects.iter().position(|p| p == &saved) { selector.set_selected(index as u32); }
     let request = Rc::new(Cell::new(0u64));
+    let filters = Rc::new(Cell::new((false, false)));
     let load: Rc<dyn Fn(u32)> = {
         let versions = versions.downgrade();
         let results = results.downgrade();
@@ -355,7 +356,7 @@ pub fn show_releases(tabs: &adw::TabView, account: Credentials, mut projects: Ve
             if let Err(error) = preferences::save_release_project(&account.base_url, project) {
                 note(&results, &format!("Could not remember project: {error}"));
             }
-            load_releases(&versions, &results, &account, project, &open, &request);
+            load_releases(&versions, &results, &account, project, &open, &request, &filters);
         })
     };
     {
@@ -467,9 +468,155 @@ pub fn add_dialog(parent: &impl IsA<gtk::Window>, account: Credentials, saved: V
     });
     window.present();
 }
+fn date_label(date: &str) -> String {
+    if date.is_empty() { return "No release date".to_owned(); }
+    let parts: Vec<_> = date.split('-').collect();
+    if parts.len() == 3 { format!("{}.{}.{}", parts[2], parts[1], parts[0]) } else { date.to_owned() }
+}
+
+fn compact_cell(text: &str, width: i32) -> gtk::Label {
+    let cell = gtk::Label::new(Some(text));
+    cell.set_xalign(0.0);
+    cell.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    if width > 0 { cell.set_width_request(width); cell.set_max_width_chars(1); }
+    else { cell.set_hexpand(true); cell.set_max_width_chars(1); }
+    cell.set_tooltip_text(Some(text));
+    cell
+}
+
+fn release_table(items: &[Issue], open: &OpenIssue) -> gtk::Box {
+    let table = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    header.add_css_class("release-table-header");
+    for (name, width) in [("ID", 88), ("Status", 126), ("Summary", 0), ("Assignee", 140)] {
+        header.append(&compact_cell(name, width));
+    }
+    table.append(&header);
+    let list = gtk::ListBox::new();
+    list.add_css_class("release-table");
+    list.set_selection_mode(gtk::SelectionMode::None);
+    list.set_show_separators(true);
+    list.set_activate_on_single_click(true);
+    let keys: Vec<_> = items.iter().map(|issue| issue.key.clone()).collect();
+    for issue in items {
+        let row = gtk::ListBoxRow::new();
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        line.add_css_class("release-table-line");
+        let key = compact_cell(&issue.key, 88);
+        key.add_css_class("heading");
+        line.append(&key);
+        let status_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        status_slot.set_width_request(126);
+        let status = gtk::Label::new(Some(&issue.status));
+        status.set_max_width_chars(15);
+        status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        status.set_tooltip_text(Some(&issue.status));
+        status.set_halign(gtk::Align::Start);
+        status.set_valign(gtk::Align::Center);
+        status.add_css_class("release-status");
+        status.add_css_class(match issue.status_category {
+            Some(StatusCategory::Done) => "release-done",
+            Some(StatusCategory::InProgress) => "release-progress",
+            _ => "release-todo",
+        });
+        status_slot.append(&status);
+        line.append(&status_slot);
+        line.append(&compact_cell(&issue.summary, 0));
+        let assignee = compact_cell(if issue.assignee.is_empty() { "Unassigned" } else { &issue.assignee }, 140);
+        assignee.add_css_class("dim-label");
+        line.append(&assignee);
+        row.set_child(Some(&line));
+        list.append(&row);
+    }
+    let open = open.clone();
+    list.connect_row_activated(move |_, row| {
+        if let Some(key) = keys.get(row.index() as usize) { open(key); }
+    });
+    table.append(&list);
+    table
+}
+
+fn render_release_bugs(
+    results: &gtk::Box, account: Credentials, id: String, name: String, date: String,
+    open: OpenIssue, project_request: Rc<Cell<u64>>, generation: u64,
+    filters: Rc<Cell<(bool, bool)>>,
+) {
+    clear(results);
+    let (card, content) = widget_card();
+    let title = heading(&name);
+    title.remove_css_class("title-3");
+    title.add_css_class("title-2");
+    content.append(&title);
+    let release_date = label(&date_label(&date));
+    release_date.add_css_class("heading");
+    release_date.add_css_class("release-date");
+    content.append(&release_date);
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let mine = gtk::CheckButton::with_label("My bugs");
+    let open_only = gtk::CheckButton::with_label("Not done");
+    let (m, o) = filters.get();
+    mine.set_active(m);
+    open_only.set_active(o);
+    toolbar.append(&mine);
+    toolbar.append(&open_only);
+    let count = gtk::Label::new(None);
+    count.set_hexpand(true);
+    count.set_xalign(1.0);
+    count.add_css_class("dim-label");
+    toolbar.append(&count);
+    content.append(&toolbar);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    content.append(&body);
+    results.append(&card);
+    let bug_request = Rc::new(Cell::new(0u64));
+    let load: Rc<dyn Fn()> = {
+        let body = body.downgrade();
+        let count = count.downgrade();
+        let mine = mine.downgrade();
+        let open_only = open_only.downgrade();
+        Rc::new(move || {
+            if project_request.get() != generation { return; }
+            let (Some(body), Some(count), Some(mine), Some(open_only)) =
+                (body.upgrade(), count.upgrade(), mine.upgrade(), open_only.upgrade()) else { return; };
+            let (m, o) = (mine.is_active(), open_only.is_active());
+            filters.set((m, o));
+            bug_request.set(bug_request.get().wrapping_add(1));
+            let bug_generation = bug_request.get();
+            clear(&body);
+            count.set_text("");
+            note(&body, "Loading bugs…");
+            let account = account.clone();
+            let id = id.clone();
+            let open = open.clone();
+            let project_request = project_request.clone();
+            let bug_request = bug_request.clone();
+            let body = body.downgrade();
+            let count = count.downgrade();
+            background(move || dashboards::release_bugs(&JiraClient::new(account)?, &id, m, o), move |result| {
+                if project_request.get() != generation || bug_request.get() != bug_generation { return; }
+                let (Some(body), Some(count)) = (body.upgrade(), count.upgrade()) else { return; };
+                clear(&body);
+                match result {
+                    Ok(items) => {
+                        count.set_text(&format!("{} bugs{}", items.len(), if items.len() >= 500 { " (first 500)" } else { "" }));
+                        if items.is_empty() { note(&body, "No matching bugs."); }
+                        else { body.append(&release_table(&items, &open)); }
+                    }
+                    Err(error) => note(&body, &format!("Could not load bugs: {error}")),
+                }
+            });
+        })
+    };
+    for button in [&mine, &open_only] {
+        let load = load.clone();
+        button.connect_toggled(move |_| load());
+    }
+    load();
+}
+
 fn load_releases(
     versions: &gtk::Box, results: &gtk::Box, account: &Credentials, project: &str,
-    open: &OpenIssue, request: &Rc<Cell<u64>>,
+    open: &OpenIssue, request: &Rc<Cell<u64>>, filters: &Rc<Cell<(bool, bool)>>,
 ) {
     versions.append(&heading("Unreleased versions"));
     note(versions, "Loading releases…");
@@ -481,6 +628,7 @@ fn load_releases(
     let worker_account = account.clone();
     let open = open.clone();
     let request = request.clone();
+    let filters = filters.clone();
     let generation = request.get();
     background(move || dashboards::releases(&JiraClient::new(worker_account)?, &project), move |result| {
         if request.get() != generation { return; }
@@ -492,58 +640,57 @@ fn load_releases(
             Err(error) => { note(&versions, &format!("Could not load releases: {error}")); return; }
         };
         if releases.is_empty() { note(&versions, "No unreleased versions."); return; }
-        let bug_request = Rc::new(Cell::new(0u64));
+        let today = glib::DateTime::now_local().ok()
+            .and_then(|date| date.format("%Y-%m-%d").ok()).map(|date| date.to_string());
+        let next_date = today.as_ref().and_then(|today| releases.iter()
+            .filter(|r| !r.date.is_empty() && r.date.as_str() >= today.as_str())
+            .map(|r| r.date.clone()).min());
         let list = gtk::ListBox::new();
         list.add_css_class("boxed-list");
+        list.add_css_class("release-versions");
         list.set_selection_mode(gtk::SelectionMode::Single);
         list.set_activate_on_single_click(true);
-        for Release { id, name, date } in releases {
-            let row = adw::ActionRow::builder()
-                .title(&name)
-                .subtitle(if date.is_empty() { "No release date" } else { &date })
-                .activatable(true).build();
+        let mut initial = None;
+        for (index, Release { id, name, date }) in releases.into_iter().enumerate() {
+            let overdue = today.as_ref().is_some_and(|today| !date.is_empty() && date.as_str() < today.as_str());
+            let next = next_date.as_ref() == Some(&date);
+            if next && initial.is_none() { initial = Some(index as i32); }
+            let row = adw::ActionRow::builder().title(&name).activatable(true).build();
             row.set_use_markup(false);
-            row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+            let suffix = gtk::Box::new(gtk::Orientation::Vertical, 3);
+            suffix.set_valign(gtk::Align::Center);
+            let date_text = label(&date_label(&date));
+            date_text.set_xalign(1.0);
+            date_text.add_css_class("heading");
+            if overdue { date_text.add_css_class("release-overdue"); }
+            else if next { date_text.add_css_class("release-next"); }
+            else if date.is_empty() { date_text.add_css_class("dim-label"); }
+            suffix.append(&date_text);
+            if overdue || next {
+                let tag = label(if overdue { "Overdue" } else { "Next release" });
+                tag.set_xalign(1.0);
+                tag.add_css_class("caption");
+                tag.add_css_class(if overdue { "release-overdue" } else { "release-next" });
+                suffix.append(&tag);
+            }
+            row.add_suffix(&suffix);
             let account = account.clone();
             let results = results.clone();
             let request = request.clone();
-            let bug_request = bug_request.clone();
             let open = open.clone();
+            let filters = filters.clone();
             row.connect_activated(move |_| {
                 if request.get() != generation { return; }
                 let Some(results) = results.upgrade() else { return; };
-                clear(&results);
-                results.append(&heading(&name));
-                note(&results, "Loading bugs…");
-                bug_request.set(bug_request.get().wrapping_add(1));
-                let bug_generation = bug_request.get();
-                let bug_request = bug_request.clone();
-                let request = request.clone();
-                let account = account.clone();
-                let id = id.clone();
-                let name = name.clone();
-                let date = date.clone();
-                let open = open.clone();
-                let results = results.downgrade();
-                background(move || dashboards::release_bugs(&JiraClient::new(account)?, &id), move |result| {
-                    if request.get() != generation || bug_request.get() != bug_generation { return; }
-                    let Some(results) = results.upgrade() else { return; };
-                    clear(&results);
-                    let (card, content) = widget_card();
-                    content.append(&heading(&name));
-                    if !date.is_empty() { note(&content, &format!("Release date: {date}")); }
-                    match result {
-                        Ok(items) => {
-                            note(&content, &format!("{} bugs{}", items.len(), if items.len() >= 500 { " (first 500)" } else { "" }));
-                            issues(&content, &items, &open, false);
-                        }
-                        Err(error) => note(&content, &format!("Could not load bugs: {error}")),
-                    }
-                    results.append(&card);
-                });
+                render_release_bugs(&results, account.clone(), id.clone(), name.clone(), date.clone(),
+                    open.clone(), request.clone(), generation, filters.clone());
             });
             list.append(&row);
         }
         versions.append(&list);
+        if let Some(row) = list.row_at_index(initial.unwrap_or(0)) {
+            list.select_row(Some(&row));
+            if let Ok(row) = row.downcast::<adw::ActionRow>() { row.emit_by_name::<()>("activated", &[]); }
+        }
     });
 }
