@@ -937,6 +937,7 @@ fn build_ui(app: &adw::Application) {
     }
     {
         let projects = ui.sidebar_projects.downgrade();
+        let projects_heading = projects_heading.downgrade();
         let releases = ui.sidebar_releases.downgrade();
         let dashboards = ui.sidebar_dashboards.downgrade();
         let board = ui.board_tab.clone();
@@ -944,9 +945,13 @@ fn build_ui(app: &adw::Application) {
             let selected = tabs.selected_page();
             let is_board = selected.as_ref() == Some(&board);
             let name = selected.map(|page| page.child().widget_name());
+            // The project filter belongs to the unified board, not other workspaces.
+            // Keep its selected project intact while the filter is hidden.
             if let Some(projects) = projects.upgrade() {
-                if is_board { projects.remove_css_class("workspace-inactive"); }
-                else { projects.add_css_class("workspace-inactive"); }
+                projects.set_visible(is_board);
+            }
+            if let Some(heading) = projects_heading.upgrade() {
+                heading.set_visible(is_board);
             }
             if let Some(releases) = releases.upgrade() {
                 if name.as_deref() == Some(crate::dashboard_ui::RELEASES_PAGE) {
