@@ -468,8 +468,6 @@ struct Preferences {
     #[serde(default)]
     dashboards_by_site: HashMap<String, Vec<crate::dashboards::Dashboard>>,
     #[serde(default)]
-    release_project_by_site: HashMap<String, String>,
-    #[serde(default)]
     board_by_site: HashMap<String, BoardSettings>,
     #[serde(default)]
     view_by_site: HashMap<String, ViewSettings>,
@@ -495,24 +493,6 @@ const ACTIVITY_LIMIT: usize = 300;
 fn push_activity(entries: &mut Vec<ActivityEntry>, entry: ActivityEntry) {
     entries.insert(0, entry);
     entries.truncate(ACTIVITY_LIMIT);
-}
-
-pub fn load_release_project(site: &str) -> Result<String> {
-    let prefs = read_preferences(&preferences_path()?)?;
-    if let Some(project) = prefs.release_project_by_site.get(site) {
-        return Ok(project.clone());
-    }
-    // Preserve the old choice if all previously configured widgets agree.
-    let projects: HashSet<_> = prefs.dashboards_by_site.get(site).into_iter().flatten()
-        .map(|dashboard| dashboard.project.as_str()).filter(|key| !key.is_empty()).collect();
-    Ok(if projects.len() == 1 { projects.into_iter().next().unwrap_or("").to_owned() } else { String::new() })
-}
-
-pub fn save_release_project(site: &str, project: &str) -> Result<()> {
-    let path = preferences_path()?;
-    let mut prefs = read_preferences(&path)?;
-    prefs.release_project_by_site.insert(site.to_owned(), project.to_owned());
-    write_preferences(&path, &prefs)
 }
 
 pub fn load_dashboards(site: &str) -> Result<Vec<crate::dashboards::Dashboard>> {
