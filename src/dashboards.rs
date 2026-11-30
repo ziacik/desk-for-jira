@@ -151,15 +151,32 @@ pub fn releases(client: &JiraClient, project: &str) -> Result<Vec<Release>> {
     Ok(versions)
 }
 
-pub fn release_bugs(client: &JiraClient, version: &str) -> Result<Vec<Issue>> {
+fn release_bugs_jql(version: &str, mine: bool, open_only: bool) -> Result<String> {
     ensure!(id(&Value::String(version.to_owned())).is_some(), "Invalid release ID");
-    client.search_issues(&format!("issuetype = Bug AND fixVersion = {version} ORDER BY priority DESC, key ASC"))
+    let mut query = format!("issuetype = Bug AND fixVersion = {version}");
+    if mine { query.push_str(" AND assignee = currentUser()"); }
+    if open_only { query.push_str(" AND statusCategory != Done"); }
+    query.push_str(" ORDER BY priority DESC, key ASC");
+    Ok(query)
+}
+
+pub fn release_bugs(client: &JiraClient, version: &str, mine: bool, open_only: bool) -> Result<Vec<Issue>> {
+    client.search_issues(&release_bugs_jql(version, mine, open_only)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn release_filters_use_jira_identity_and_status_category() {
+        assert_eq!(release_bugs_jql("12", true, true).unwrap(),
+            "issuetype = Bug AND fixVersion = 12 AND assignee = currentUser() AND statusCategory != Done ORDER BY priority DESC, key ASC");
+        assert_eq!(release_bugs_jql("12", false, false).unwrap(),
+            "issuetype = Bug AND fixVersion = 12 ORDER BY priority DESC, key ASC");
+        assert!(release_bugs_jql("12 OR 1=1", true, false).is_err());
+    }
 
     #[test]
     fn dashboard_urls_stay_on_connected_site() {
