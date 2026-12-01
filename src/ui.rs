@@ -359,11 +359,16 @@ fn build_ui(app: &adw::Application) {
         .height_request(580)
         .build();
 
+    // Keep a complete set of native window controls even on desktops whose
+    // GTK decoration layout omits them (for example, tiling configurations).
+    const WINDOW_DECORATION_LAYOUT: &str = ":minimize,maximize,close";
+
     // Each split pane owns its own header so backgrounds and dividers continue
     // uninterrupted from the top of the window.
     let header = adw::HeaderBar::new();
     header.add_css_class("pane-header");
     header.add_css_class("board-pane-header");
+    header.set_decoration_layout(Some(WINDOW_DECORATION_LAYOUT));
     header.set_show_start_title_buttons(false);
     header.set_show_end_title_buttons(true);
     let header_title = adw::WindowTitle::new("Desk for Jira", "Jira issues and boards");
@@ -564,6 +569,7 @@ fn build_ui(app: &adw::Application) {
     let detail_header = adw::HeaderBar::new();
     detail_header.add_css_class("pane-header");
     detail_header.add_css_class("detail-pane-header");
+    detail_header.set_decoration_layout(Some(WINDOW_DECORATION_LAYOUT));
     detail_header.set_show_start_title_buttons(false);
     detail_header.set_show_end_title_buttons(true);
     let detail_heading = gtk::Label::new(Some("Ticket"));
@@ -658,7 +664,7 @@ fn build_ui(app: &adw::Application) {
     sidebar_header.add_css_class("pane-header");
     sidebar_header.add_css_class("sidebar-pane-header");
     sidebar_header.set_show_title(false);
-    sidebar_header.set_show_start_title_buttons(true);
+    sidebar_header.set_show_start_title_buttons(false);
     sidebar_header.set_show_end_title_buttons(false);
     sidebar_header.pack_end(&connect_button);
     let sidebar_toolbar = adw::ToolbarView::new();
@@ -737,19 +743,16 @@ fn build_ui(app: &adw::Application) {
     workspace_split.set_start_child(Some(&sidebar));
     let saved_sidebar_width = Rc::new(Cell::new(initial_layout.sidebar_width));
     sidebar.set_visible(initial_layout.sidebar_visible);
-    header.set_show_start_title_buttons(!initial_layout.sidebar_visible);
     sidebar_toggle.connect_toggled({
         let sidebar = sidebar.clone();
         let workspace_split = workspace_split.clone();
         let saved_sidebar_width = saved_sidebar_width.clone();
-        let header = header.clone();
         let layout = layout.clone();
         let layout_save_timer = layout_save_timer.clone();
         move |button| {
             if button.is_active() {
                 sidebar.set_visible(true);
                 workspace_split.set_position(saved_sidebar_width.get());
-                header.set_show_start_title_buttons(false);
             } else {
                 let width = workspace_split.position();
                 if width >= 184 {
@@ -757,7 +760,6 @@ fn build_ui(app: &adw::Application) {
                     layout.borrow_mut().sidebar_width = width;
                 }
                 sidebar.set_visible(false);
-                header.set_show_start_title_buttons(true);
             }
             layout.borrow_mut().sidebar_visible = button.is_active();
             queue_layout_save(&layout, &layout_save_timer);
@@ -867,6 +869,18 @@ fn build_ui(app: &adw::Application) {
     let tab_header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     tab_header.append(&tab_bar);
     tab_header.append(&new_review);
+    // Board and inspector headers are not visible on other tabs. Put native
+    // controls in the tab strip on those pages, without adding another row
+    // or duplicating the controls when the board is selected.
+    let tab_controls = gtk::WindowControls::new(gtk::PackType::End);
+    tab_controls.set_decoration_layout(Some(WINDOW_DECORATION_LAYOUT));
+    tab_controls.set_valign(gtk::Align::Center);
+    tab_controls.set_visible(false);
+    tab_header.append(&tab_controls);
+    tabs.connect_selected_page_notify({
+        let board_tab = board_tab.clone();
+        move |tabs| tab_controls.set_visible(tabs.selected_page().as_ref() != Some(&board_tab))
+    });
     let tabbed_workspace = gtk::Box::new(gtk::Orientation::Vertical, 0);
     tabbed_workspace.set_hexpand(true);
     tabbed_workspace.set_vexpand(true);
@@ -1043,6 +1057,34 @@ fn build_ui(app: &adw::Application) {
             }
             let on_board = close_ui.tabs.selected_page().as_ref()
                 == Some(&close_ui.board_tab);
+            // Handle these before TabView shortcuts, including the protected
+            // Board page. All window exits go through the normal close handler.
+            let ctrl_only = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                && !modifiers.intersects(
+                    gtk::gdk::ModifierType::ALT_MASK
+                        | gtk::gdk::ModifierType::SHIFT_MASK
+                        | gtk::gdk::ModifierType::SUPER_MASK,
+                );
+            let alt_only = modifiers.contains(gtk::gdk::ModifierType::ALT_MASK)
+                && !modifiers.intersects(
+                    gtk::gdk::ModifierType::CONTROL_MASK
+                        | gtk::gdk::ModifierType::SHIFT_MASK
+                        | gtk::gdk::ModifierType::SUPER_MASK,
+                );
+            if (ctrl_only && key == gtk::gdk::Key::q)
+                || (alt_only && key == gtk::gdk::Key::F4)
+            {
+                close_ui.window.close();
+                return glib::Propagation::Stop;
+            }
+            if ctrl_only && key == gtk::gdk::Key::w {
+                if on_board {
+                    close_ui.window.close();
+                } else if let Some(page) = close_ui.tabs.selected_page() {
+                    close_ui.tabs.close_page(&page);
+                }
+                return glib::Propagation::Stop;
+            }
             if on_board && close_ui.detail_panel.is_visible()
                 && modifiers.contains(gtk::gdk::ModifierType::ALT_MASK)
                 && !modifiers.intersects(
