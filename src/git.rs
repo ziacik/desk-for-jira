@@ -394,7 +394,7 @@ fn archive_and_switch(tree: &Worktree, key: &str, branch: &str, published: bool,
         }
         // Never overwrite ignored files or discard edits made since snapshot.
         output(&tree.path, &["switch", "--no-overwrite-ignore",
-            "--no-recurse-submodules", "-C", &new_branch, target])?;
+            "--no-recurse-submodules", "--no-track", "-C", &new_branch, target])?;
         Ok(())
     })();
     change.with_context(|| format!("Snapshot preserved as {archive}; restart incomplete"))?;
