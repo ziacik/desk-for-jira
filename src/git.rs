@@ -282,7 +282,7 @@ fn archive_ref(repository: &Path, key: &str, archive: &str) -> Result<String> {
     Ok(format!("refs/heads/{archive}"))
 }
 
-fn restart_branch(repository: &Path, tree: &Worktree, key: &str) -> Result<String> {
+fn restart_branch(repository: &Path, tree: &Worktree, key: &str) -> Result<(String, bool)> {
     let branch = tree.branch.as_deref().context("Detached worktree cannot be restarted")?;
     if !branch_matches_issue(branch, key) || is_primary_worktree(repository, tree)? {
         bail!("Only a linked worktree belonging to this ticket can be restarted");
@@ -314,14 +314,14 @@ fn restart_branch(repository: &Path, tree: &Worktree, key: &str) -> Result<Strin
     }
     let local = format!("refs/heads/{branch}");
     if !output(repository, &["for-each-ref", "--format=%(upstream)", &local])?.is_empty() {
-        bail!("This branch has an upstream. Restart would rewrite published history.");
+        return Ok((branch.to_owned(), true));
     }
     for remote in output(repository, &["remote"])?.lines() {
         if !output(repository, &["ls-remote", "--heads", "--", remote, &local])?.is_empty() {
-            bail!("Branch {branch} already exists on {remote}; restart would rewrite published history.");
+            return Ok((branch.to_owned(), true));
         }
     }
-    Ok(branch.to_owned())
+    Ok((branch.to_owned(), false))
 }
 
 struct TemporaryIndex(PathBuf);
@@ -372,9 +372,21 @@ fn snapshot(worktree: &Path, key: &str) -> Result<(String, String)> {
     Ok((archive, commit))
 }
 
-fn archive_and_switch(tree: &Worktree, key: &str, branch: &str, target: &str) -> Result<String> {
+fn archive_and_switch(tree: &Worktree, key: &str, branch: &str, published: bool, target: &str) -> Result<String> {
     let (archive, commit) = snapshot(&tree.path, key)?;
+    let new_branch = if published {
+        let id = archive.rsplit('/').next().context("Missing archive ID")?;
+        format!("{key}-restart-{id}")
+    } else {
+        branch.to_owned()
+    };
     let change = (|| -> Result<()> {
+        if published {
+            // Start the new attempt at the same commit first, preserving the
+            // original local branch, its upstream and any existing PR.
+            output(&tree.path, &["switch", "--no-overwrite-ignore",
+                "--no-recurse-submodules", "--no-track", "-c", &new_branch])?;
+        }
         // Align the real index with the saved snapshot without touching files.
         output(&tree.path, &["reset", "--mixed", &commit])?;
         if !status(&tree.path)?.is_empty() {
@@ -382,7 +394,7 @@ fn archive_and_switch(tree: &Worktree, key: &str, branch: &str, target: &str) ->
         }
         // Never overwrite ignored files or discard edits made since snapshot.
         output(&tree.path, &["switch", "--no-overwrite-ignore",
-            "--no-recurse-submodules", "-C", branch, target])?;
+            "--no-recurse-submodules", "-C", &new_branch, target])?;
         Ok(())
     })();
     change.with_context(|| format!("Snapshot preserved as {archive}; restart incomplete"))?;
@@ -390,7 +402,7 @@ fn archive_and_switch(tree: &Worktree, key: &str, branch: &str, target: &str) ->
 }
 
 pub fn restart_worktree(repository: &Path, tree: &Worktree, key: &str, base: &str) -> Result<String> {
-    let branch = restart_branch(repository, tree, key)?;
+    let (branch, published) = restart_branch(repository, tree, key)?;
     if base == "HEAD" || base == branch || base.starts_with(ARCHIVE_PREFIX) {
         bail!("Choose an integration branch, not the current ticket or an archive");
     }
@@ -403,14 +415,14 @@ pub fn restart_worktree(repository: &Path, tree: &Worktree, key: &str, base: &st
         format!("refs/heads/{base}")
     };
     let target = output(repository, &["rev-parse", "--verify", &format!("{target}^{{commit}}")])?;
-    archive_and_switch(tree, key, &branch, &target)
+    archive_and_switch(tree, key, &branch, published, &target)
 }
 
 pub fn restore_archive(repository: &Path, tree: &Worktree, key: &str, archive: &str) -> Result<String> {
-    let branch = restart_branch(repository, tree, key)?;
+    let (branch, published) = restart_branch(repository, tree, key)?;
     let reference = archive_ref(repository, key, archive)?;
     let target = output(repository, &["rev-parse", "--verify", &format!("{reference}^{{commit}}")])?;
-    archive_and_switch(tree, key, &branch, &target)
+    archive_and_switch(tree, key, &branch, published, &target)
 }
 
 pub fn archive_diff(repository: &Path, key: &str, archive: &str, base: &str) -> Result<String> {
@@ -735,6 +747,51 @@ mod tests {
         assert_eq!(output(&root, &["show", &format!("{second}:fresh.txt")]).unwrap(), "new attempt");
         assert_eq!(archived_work(&root, "ART-2272").unwrap().len(), 2);
         fs::remove_dir_all(path).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+
+    #[test]
+    fn restart_published_branch_uses_new_untracked_branch() {
+        let root = temporary_repo();
+        output(&root, &["config", "user.name", "Test"]).unwrap();
+        output(&root, &["config", "user.email", "test@example.org"]).unwrap();
+        let remote = root.with_extension("remote");
+        fs::create_dir_all(&remote).unwrap();
+        output(&remote, &["init", "--bare"]).unwrap();
+        output(&root, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+        output(&root, &["push", "-u", "origin", "main"]).unwrap();
+        let path = root.with_extension("published");
+        create(&CreateWorktree { repository: &root, destination: &path,
+            branch: "ART-2272", base: "main", fetch: false }).unwrap();
+        fs::write(path.join("file.txt"), "published").unwrap();
+        output(&path, &["commit", "-am", "published work"]).unwrap();
+        output(&path, &["push", "-u", "origin", "ART-2272"]).unwrap();
+        let old_head = output(&path, &["rev-parse", "HEAD"]).unwrap();
+        fs::write(path.join("file.txt"), "staged").unwrap();
+        output(&path, &["add", "file.txt"]).unwrap();
+        fs::write(path.join("file.txt"), "unstaged").unwrap();
+        fs::write(path.join("new.txt"), "untracked").unwrap();
+        fs::write(root.join("base.txt"), "latest").unwrap();
+        output(&root, &["add", "base.txt"]).unwrap();
+        output(&root, &["commit", "-m", "advance base"]).unwrap();
+        output(&root, &["push"]).unwrap();
+        let tree = Worktree { path: path.clone(), branch: Some("ART-2272".into()) };
+        let archive = restart_worktree(&root, &tree, "ART-2272", "origin/main").unwrap();
+        let current = output(&path, &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        assert!(current.starts_with("ART-2272-restart-"));
+        assert_eq!(output(&root, &["rev-parse", "ART-2272"]).unwrap(), old_head);
+        assert_eq!(output(&remote, &["rev-parse", "ART-2272"]).unwrap(), old_head);
+        assert_eq!(output(&path, &["rev-parse", "HEAD"]).unwrap(),
+            output(&root, &["rev-parse", "main"]).unwrap());
+        assert!(output(&root, &["for-each-ref", "--format=%(upstream)",
+            &format!("refs/heads/{current}")]).unwrap().is_empty());
+        assert!(status(&path).unwrap().is_empty());
+        assert_eq!(output(&root, &["show", &format!("{archive}:file.txt")]).unwrap(), "unstaged");
+        assert_eq!(output(&root, &["show", &format!("{archive}^:file.txt")]).unwrap(), "staged");
+        assert_eq!(output(&root, &["show", &format!("{archive}:new.txt")]).unwrap(), "untracked");
+        fs::remove_dir_all(path).unwrap();
+        fs::remove_dir_all(remote).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
