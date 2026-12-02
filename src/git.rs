@@ -1,4 +1,4 @@
-//! Local Git operations for ticket worktrees. Never changes the current checkout.
+//! Local Git operations for ticket worktrees. Never changes the primary checkout.
 use std::{
     collections::HashSet,
     fs,
@@ -89,6 +89,7 @@ pub fn worktrees(repository: &Path) -> Result<Vec<Worktree>> {
 }
 
 pub fn branch_matches_issue(branch: &str, key: &str) -> bool {
+    if branch.starts_with(ARCHIVE_PREFIX) { return false; }
     let branch = branch.rsplit('/').next().unwrap_or(branch);
     branch.eq_ignore_ascii_case(key)
         || branch.get(..key.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(key))
@@ -161,7 +162,7 @@ pub fn available_bases(repository: &Path) -> Result<Vec<String>> {
     let refs = output(repository, &["for-each-ref", "--format=%(refname:short)",
         "refs/heads", "refs/remotes"])?;
     let mut result: Vec<String> = refs.lines()
-        .filter(|s| !s.ends_with("/HEAD")).map(str::to_owned).collect();
+        .filter(|s| !s.ends_with("/HEAD") && !s.starts_with(ARCHIVE_PREFIX)).map(str::to_owned).collect();
     result.push("HEAD".to_owned());
     result.sort();
     result.dedup();
@@ -257,6 +258,193 @@ pub fn create(request: &CreateWorktree<'_>) -> Result<bool> {
             path, request.base])?;
     }
     Ok(!exists)
+}
+
+
+const ARCHIVE_PREFIX: &str = "archive/";
+
+fn archive_prefix(key: &str) -> String {
+    format!("{ARCHIVE_PREFIX}{}/", key.to_ascii_uppercase())
+}
+
+pub fn archived_work(repository: &Path, key: &str) -> Result<Vec<String>> {
+    let prefix = archive_prefix(key);
+    let refs = output(repository, &["for-each-ref", "--sort=-refname",
+        "--format=%(refname:short)", &format!("refs/heads/{prefix}")])?;
+    Ok(refs.lines().filter(|name| name.starts_with(&prefix))
+        .map(str::to_owned).collect())
+}
+
+fn archive_ref(repository: &Path, key: &str, archive: &str) -> Result<String> {
+    if !archived_work(repository, key)?.iter().any(|name| name == archive) {
+        bail!("Archive is not registered for this ticket");
+    }
+    Ok(format!("refs/heads/{archive}"))
+}
+
+fn restart_branch(repository: &Path, tree: &Worktree, key: &str) -> Result<(String, bool)> {
+    let branch = tree.branch.as_deref().context("Detached worktree cannot be restarted")?;
+    if !branch_matches_issue(branch, key) || is_primary_worktree(repository, tree)? {
+        bail!("Only a linked worktree belonging to this ticket can be restarted");
+    }
+    if !worktrees(repository)?.iter().any(|candidate| candidate == tree) {
+        bail!("The selected worktree has changed; refresh and try again");
+    }
+    if output(&tree.path, &["symbolic-ref", "--short", "HEAD"])? != branch {
+        bail!("The selected worktree branch has changed");
+    }
+    let git_dir = PathBuf::from(output(&tree.path, &["rev-parse", "--absolute-git-dir"])?);
+    for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+        "rebase-apply", "sequencer", "BISECT_LOG"] {
+        if git_dir.join(marker).exists() {
+            bail!("Finish or abort the in-progress Git operation before restarting");
+        }
+    }
+    if !output(&tree.path, &["ls-files", "-u"])?.is_empty() {
+        bail!("Resolve unmerged files before restarting");
+    }
+    if output(&tree.path, &["ls-files", "--stage"])?.lines()
+        .any(|line| line.starts_with("160000 ")) {
+        bail!("Restart is not supported for worktrees containing submodules");
+    }
+    if output(&tree.path, &["ls-files", "-v"])?.lines()
+        .any(|line| line.starts_with("S ") || line.as_bytes().first()
+            .is_some_and(u8::is_ascii_lowercase)) {
+        bail!("Restart is not supported with skip-worktree or assume-unchanged files");
+    }
+    let local = format!("refs/heads/{branch}");
+    if !output(repository, &["for-each-ref", "--format=%(upstream)", &local])?.is_empty() {
+        return Ok((branch.to_owned(), true));
+    }
+    for remote in output(repository, &["remote"])?.lines() {
+        if !output(repository, &["ls-remote", "--heads", "--", remote, &local])?.is_empty() {
+            return Ok((branch.to_owned(), true));
+        }
+    }
+    Ok((branch.to_owned(), false))
+}
+
+struct TemporaryIndex(PathBuf);
+impl Drop for TemporaryIndex {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn indexed_output(worktree: &Path, index: &Path, args: &[&str]) -> Result<String> {
+    let result = Command::new("git").arg("-C").arg(worktree).args(args)
+        .env("GIT_INDEX_FILE", index).output()?;
+    if !result.status.success() {
+        bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&result.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
+}
+
+// Save staged state separately, then the complete working tree including
+// untracked files. Do not modify the real index before creating the archive.
+fn snapshot(worktree: &Path, key: &str) -> Result<(String, String)> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let date = gtk::glib::DateTime::from_unix_utc(now.as_secs() as i64)?
+        .format("%Y-%m-%d_%H-%M-%S")?;
+    let id = format!("{date}Z-{:09}-{}", now.subsec_nanos(), std::process::id());
+    let archive = format!("{}{id}", archive_prefix(key));
+    let git_dir = PathBuf::from(output(worktree, &["rev-parse", "--absolute-git-dir"])?);
+    let index = TemporaryIndex(git_dir.join(format!("desk-for-jira-archive-{id}.index")));
+    let head = output(worktree, &["rev-parse", "HEAD"])?;
+    let head_tree = output(worktree, &["rev-parse", "HEAD^{tree}"])?;
+    let staged = output(worktree, &["write-tree"])?;
+    indexed_output(worktree, &index.0, &["read-tree", &staged])?;
+    indexed_output(worktree, &index.0, &["add", "-A", "--", "."])?;
+    if indexed_output(worktree, &index.0, &["ls-files", "--stage"])?.lines()
+        .any(|line| line.starts_with("160000 ")) {
+        bail!("Cannot archive an embedded Git repository or submodule");
+    }
+    let full = indexed_output(worktree, &index.0, &["write-tree"])?;
+    let parent = if staged == head_tree { head } else {
+        output(worktree, &["commit-tree", &staged, "-p", &head,
+            "-m", "Archive staged changes"])?
+    };
+    let commit = if full == staged { parent } else {
+        output(worktree, &["commit-tree", &full, "-p", &parent,
+            "-m", "Archive working tree changes"])?
+    };
+    output(worktree, &["branch", "--no-track", &archive, &commit])?;
+    Ok((archive, commit))
+}
+
+fn archive_and_switch(tree: &Worktree, key: &str, branch: &str, published: bool, target: &str) -> Result<String> {
+    let (archive, commit) = snapshot(&tree.path, key)?;
+    let new_branch = if published {
+        let id = archive.rsplit('/').next().context("Missing archive ID")?;
+        format!("{key}-restart-{id}")
+    } else {
+        branch.to_owned()
+    };
+    let change = (|| -> Result<()> {
+        if published {
+            // Start the new attempt at the same commit first, preserving the
+            // original local branch, its upstream and any existing PR.
+            output(&tree.path, &["switch", "--no-overwrite-ignore",
+                "--no-recurse-submodules", "--no-track", "-c", &new_branch])?;
+        }
+        // Align the real index with the saved snapshot without touching files.
+        output(&tree.path, &["reset", "--mixed", &commit])?;
+        if !status(&tree.path)?.is_empty() {
+            bail!("Files changed while archiving; worktree was not restarted");
+        }
+        // Never overwrite ignored files or discard edits made since snapshot.
+        output(&tree.path, &["switch", "--no-overwrite-ignore",
+            "--no-recurse-submodules", "--no-track", "-C", &new_branch, target])?;
+        Ok(())
+    })();
+    change.with_context(|| format!("Snapshot preserved as {archive}; restart incomplete"))?;
+    Ok(archive)
+}
+
+pub fn restart_worktree(repository: &Path, tree: &Worktree, key: &str, base: &str) -> Result<String> {
+    let (branch, published) = restart_branch(repository, tree, key)?;
+    if base == "HEAD" || base == branch || base.starts_with(ARCHIVE_PREFIX) {
+        bail!("Choose an integration branch, not the current ticket or an archive");
+    }
+    let target = if let Some((remote, name)) = remote_merge_target(repository, base)? {
+        let tracking = format!("refs/remotes/{remote}/{name}");
+        let spec = format!("+refs/heads/{name}:{tracking}");
+        output(repository, &["fetch", "--no-tags", "--", &remote, &spec])?;
+        tracking
+    } else {
+        format!("refs/heads/{base}")
+    };
+    let target = output(repository, &["rev-parse", "--verify", &format!("{target}^{{commit}}")])?;
+    archive_and_switch(tree, key, &branch, published, &target)
+}
+
+pub fn restore_archive(repository: &Path, tree: &Worktree, key: &str, archive: &str) -> Result<String> {
+    let (branch, published) = restart_branch(repository, tree, key)?;
+    let reference = archive_ref(repository, key, archive)?;
+    let target = output(repository, &["rev-parse", "--verify", &format!("{reference}^{{commit}}")])?;
+    archive_and_switch(tree, key, &branch, published, &target)
+}
+
+pub fn archive_diff(repository: &Path, key: &str, archive: &str, base: &str) -> Result<String> {
+    let reference = archive_ref(repository, key, archive)?;
+    let ancestor = output(repository, &["merge-base", base, &reference])?;
+    output(repository, &["diff", "--no-ext-diff", "--no-color", &ancestor, &reference, "--"])
+}
+
+pub fn open_archive(repository: &Path, key: &str, archive: &str, destination: &Path, editor: &str) -> Result<()> {
+    let reference = archive_ref(repository, key, archive)?;
+    let commit = output(repository, &["rev-parse", "--verify", &reference])?;
+    let path = destination.to_str().context("Archive path is not valid UTF-8")?;
+    if destination.exists() {
+        if !worktrees(repository)?.iter().any(|tree| tree.path == destination && tree.branch.is_none())
+            || output(destination, &["rev-parse", "HEAD"])? != commit {
+            bail!("Archive directory already exists and is not the expected detached worktree");
+        }
+    } else {
+        if let Some(parent) = destination.parent() { fs::create_dir_all(parent)?; }
+        output(repository, &["worktree", "add", "--detach", "--", path, &commit])?;
+    }
+    open_editor(destination, editor)
 }
 
 pub fn status(worktree: &Path) -> Result<String> {
@@ -521,6 +709,111 @@ mod tests {
         assert!(Command::new("git").args(["-c", "user.name=Test", "-c", "user.email=test@example.org",
             "commit", "-m", "init"]).current_dir(&root).output().unwrap().status.success());
         root
+    }
+
+
+    #[test]
+    fn restart_and_restore_preserve_history_and_untracked_files() {
+        let root = temporary_repo();
+        output(&root, &["config", "user.name", "Test"]).unwrap();
+        output(&root, &["config", "user.email", "test@example.org"]).unwrap();
+        let path = root.with_extension("restart");
+        create(&CreateWorktree { repository: &root, destination: &path,
+            branch: "ART-2272", base: "main", fetch: false }).unwrap();
+        fs::write(path.join("file.txt"), "committed").unwrap();
+        output(&path, &["commit", "-am", "ticket work"]).unwrap();
+        let old_head = output(&path, &["rev-parse", "HEAD"]).unwrap();
+        fs::write(path.join("file.txt"), "staged").unwrap();
+        output(&path, &["add", "file.txt"]).unwrap();
+        fs::write(path.join("file.txt"), "unstaged").unwrap();
+        fs::write(path.join("new.txt"), "untracked").unwrap();
+        fs::write(root.join("master.txt"), "new base").unwrap();
+        output(&root, &["add", "master.txt"]).unwrap();
+        output(&root, &["commit", "-m", "advance base"]).unwrap();
+        let tree = Worktree { path: path.clone(), branch: Some("ART-2272".into()) };
+        let archive = restart_worktree(&root, &tree, "ART-2272", "main").unwrap();
+        assert_eq!(output(&path, &["rev-parse", "HEAD"]).unwrap(),
+            output(&root, &["rev-parse", "HEAD"]).unwrap());
+        assert!(status(&path).unwrap().is_empty());
+        assert!(!path.join("new.txt").exists());
+        assert_eq!(output(&root, &["show", &format!("{archive}:file.txt")]).unwrap(), "unstaged");
+        assert_eq!(output(&root, &["show", &format!("{archive}^:file.txt")]).unwrap(), "staged");
+        assert_eq!(output(&root, &["rev-parse", &format!("{archive}^^")]).unwrap(), old_head);
+        assert_eq!(matching_branches(&root, "ART-2272").unwrap(), vec!["ART-2272"]);
+        fs::write(path.join("fresh.txt"), "new attempt").unwrap();
+        let second = restore_archive(&root, &tree, "ART-2272", &archive).unwrap();
+        assert_eq!(fs::read_to_string(path.join("new.txt")).unwrap(), "untracked");
+        assert_eq!(fs::read_to_string(path.join("file.txt")).unwrap(), "unstaged");
+        assert_eq!(output(&root, &["show", &format!("{second}:fresh.txt")]).unwrap(), "new attempt");
+        assert_eq!(archived_work(&root, "ART-2272").unwrap().len(), 2);
+        fs::remove_dir_all(path).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+
+    #[test]
+    fn restart_published_branch_uses_new_untracked_branch() {
+        let root = temporary_repo();
+        output(&root, &["config", "user.name", "Test"]).unwrap();
+        output(&root, &["config", "user.email", "test@example.org"]).unwrap();
+        let remote = root.with_extension("remote");
+        fs::create_dir_all(&remote).unwrap();
+        output(&remote, &["init", "--bare"]).unwrap();
+        output(&root, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+        output(&root, &["push", "-u", "origin", "main"]).unwrap();
+        let path = root.with_extension("published");
+        create(&CreateWorktree { repository: &root, destination: &path,
+            branch: "ART-2272", base: "main", fetch: false }).unwrap();
+        fs::write(path.join("file.txt"), "published").unwrap();
+        output(&path, &["commit", "-am", "published work"]).unwrap();
+        output(&path, &["push", "-u", "origin", "ART-2272"]).unwrap();
+        let old_head = output(&path, &["rev-parse", "HEAD"]).unwrap();
+        fs::write(path.join("file.txt"), "staged").unwrap();
+        output(&path, &["add", "file.txt"]).unwrap();
+        fs::write(path.join("file.txt"), "unstaged").unwrap();
+        fs::write(path.join("new.txt"), "untracked").unwrap();
+        fs::write(root.join("base.txt"), "latest").unwrap();
+        output(&root, &["add", "base.txt"]).unwrap();
+        output(&root, &["commit", "-m", "advance base"]).unwrap();
+        output(&root, &["push"]).unwrap();
+        let tree = Worktree { path: path.clone(), branch: Some("ART-2272".into()) };
+        let archive = restart_worktree(&root, &tree, "ART-2272", "origin/main").unwrap();
+        let current = output(&path, &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        assert!(current.starts_with("ART-2272-restart-"));
+        assert_eq!(output(&root, &["rev-parse", "ART-2272"]).unwrap(), old_head);
+        assert_eq!(output(&remote, &["rev-parse", "ART-2272"]).unwrap(), old_head);
+        assert_eq!(output(&path, &["rev-parse", "HEAD"]).unwrap(),
+            output(&root, &["rev-parse", "main"]).unwrap());
+        assert!(output(&root, &["for-each-ref", "--format=%(upstream)",
+            &format!("refs/heads/{current}")]).unwrap().is_empty());
+        assert!(status(&path).unwrap().is_empty());
+        assert_eq!(output(&root, &["show", &format!("{archive}:file.txt")]).unwrap(), "unstaged");
+        assert_eq!(output(&root, &["show", &format!("{archive}^:file.txt")]).unwrap(), "staged");
+        assert_eq!(output(&root, &["show", &format!("{archive}:new.txt")]).unwrap(), "untracked");
+        fs::remove_dir_all(path).unwrap();
+        fs::remove_dir_all(remote).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restart_refuses_to_overwrite_ignored_files() {
+        let root = temporary_repo();
+        output(&root, &["config", "user.name", "Test"]).unwrap();
+        output(&root, &["config", "user.email", "test@example.org"]).unwrap();
+        let path = root.with_extension("ignored");
+        create(&CreateWorktree { repository: &root, destination: &path,
+            branch: "ART-2272", base: "main", fetch: false }).unwrap();
+        fs::write(path.join(".gitignore"), "private.txt\n").unwrap();
+        fs::write(path.join("private.txt"), "local secret").unwrap();
+        fs::write(root.join("private.txt"), "tracked upstream").unwrap();
+        output(&root, &["add", "private.txt"]).unwrap();
+        output(&root, &["commit", "-m", "track formerly ignored file"]).unwrap();
+        let tree = Worktree { path: path.clone(), branch: Some("ART-2272".into()) };
+        assert!(restart_worktree(&root, &tree, "ART-2272", "main").is_err());
+        assert_eq!(fs::read_to_string(path.join("private.txt")).unwrap(), "local secret");
+        assert_eq!(archived_work(&root, "ART-2272").unwrap().len(), 1);
+        fs::remove_dir_all(path).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
