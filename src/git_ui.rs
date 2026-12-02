@@ -506,7 +506,7 @@ impl View {
         let confirmation = gtk::AlertDialog::builder()
             .message("Archive and restart worktree?")
             .detail(format!(
-                "Save all commits, staged changes and untracked files to a local archive, then restart this branch from the latest {base}.\n\nIgnored files stay in place. Published branches are protected. Close running Codex sessions and stop editing before continuing."
+                "Save all commits, staged changes and untracked files to a local archive, then restart this branch from the latest {base}.\n\nIgnored files stay in place. If this branch has an upstream or already exists remotely, a new ticket branch is created in the same worktree. The original branch and its PR remain unchanged. Close running Codex sessions and stop editing before continuing."
             ))
             .buttons(["Cancel", "Archive and restart"])
             .cancel_button(0).default_button(0).modal(true).build();
@@ -524,7 +524,7 @@ impl View {
         let confirmation = gtk::AlertDialog::builder()
             .message("Restore archived work?")
             .detail(format!(
-                "Archive the current work first, then replace the current ticket branch with {archive}. The selected archive remains available. Restored changes are committed snapshots.\n\nClose running Codex sessions and stop editing before continuing."
+                "Archive the current work first, then restore {archive} into this worktree. Published branches are kept unchanged and a new ticket branch is created if needed. The selected archive remains available. Restored changes are committed snapshots.\n\nClose running Codex sessions and stop editing before continuing."
             ))
             .buttons(["Cancel", "Archive current and restore"])
             .cancel_button(0).default_button(0).modal(true).build();
@@ -562,7 +562,18 @@ impl View {
                 Ok(archive) => {
                     let action = if restore { "Restored archived work" } else { "Restarted worktree" };
                     let mut message = format!("{action}. Previous work saved as {archive}.");
-                    if !restore && let Some(branch) = tree.branch.as_deref() {
+                    let current_branch = view.trees.borrow().iter()
+                        .find(|candidate| candidate.path == tree.path)
+                        .and_then(|candidate| candidate.branch.clone());
+                    if let Some(branch) = current_branch.as_deref()
+                        && tree.branch.as_deref() != Some(branch)
+                    {
+                        message.push_str(&format!(" New branch: {branch}. Original branch unchanged."));
+                    }
+                    if !restore && let Some(branch) = current_branch.as_deref() {
+                        view.settings.borrow_mut().forget_worktree_origin(
+                            &tree.path.to_string_lossy(),
+                        );
                         view.settings.borrow_mut().remember_worktree_origin(
                             &repo.path, &tree.path.to_string_lossy(), branch, &target,
                         );
