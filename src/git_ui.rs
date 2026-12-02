@@ -149,6 +149,9 @@ struct View {
     retry: gtk::Button,
     terminal: gtk::Button,
     remove: gtk::Button,
+    archive_box: gtk::Box,
+    archive_picker: gtk::DropDown,
+    archive_restore: gtk::Button,
     active_tree: Rc<RefCell<Option<Worktree>>>,
 }
 
@@ -173,6 +176,7 @@ impl View {
     fn refresh(&self) {
         let Some(repo) = self.selected() else {
             self.create.set_sensitive(false);
+            self.archive_box.set_visible(false);
             self.new_box.set_visible(false);
             self.existing_box.set_visible(false);
             self.root_field.set_visible(false);
@@ -227,6 +231,7 @@ impl View {
         } else { &repo.setup });
         // An auto-detected setup command must be opted into by the user.
         self.run_setup.set_active(!repo.setup.trim().is_empty());
+        self.refresh_archives();
     }
 
     fn choose_tree(&self) {
@@ -295,6 +300,7 @@ impl View {
         self.terminal.set_visible(true);
         self.codex.set_visible(true);
         self.more.set_visible(true);
+        self.archive_restore.set_sensitive(true);
     }
 
     fn update_path(&self) {
@@ -467,6 +473,177 @@ impl View {
                     Err(error) => report(&view.info, &error),
                 }
             });
+        });
+    }
+
+
+    fn refresh_archives(&self) {
+        let Some(repo) = self.selected() else {
+            self.archive_box.set_visible(false);
+            return;
+        };
+        match git::archived_work(Path::new(&repo.path), &self.key) {
+            Ok(archives) => {
+                set_choices(&self.archive_picker, &archives, 0);
+                self.archive_box.set_visible(!archives.is_empty());
+                self.archive_restore.set_sensitive(self.active_tree.borrow().is_some());
+            }
+            Err(error) => {
+                self.archive_box.set_visible(false);
+                report(&self.info, &format!("Cannot list archives: {error:#}"));
+            }
+        }
+    }
+
+    fn confirm_restart(self: &Rc<Self>) {
+        let Some(tree) = self.active_tree.borrow().clone() else { return; };
+        let Some(repo) = self.selected() else { return; };
+        let base = git::recommended_base(Path::new(&repo.path));
+        if base == "HEAD" || tree.branch.as_deref() == Some(base.as_str()) {
+            report(&self.info, "No integration branch could be determined for this repository.");
+            return;
+        }
+        let confirmation = gtk::AlertDialog::builder()
+            .message("Archive and restart worktree?")
+            .detail(format!(
+                "Save all commits, staged changes and untracked files to a local archive, then restart this branch from the latest {base}.\n\nIgnored files stay in place. Published branches are protected. Close running Codex sessions and stop editing before continuing."
+            ))
+            .buttons(["Cancel", "Archive and restart"])
+            .cancel_button(0).default_button(0).modal(true).build();
+        let view = self.clone();
+        confirmation.choose(Some(&self.dialog), None::<&gtk::gio::Cancellable>, move |response| {
+            if !matches!(response, Ok(1)) { return; }
+            view.switch_archived_work(repo.clone(), tree.clone(), base.clone(), false);
+        });
+    }
+
+    fn confirm_restore(self: &Rc<Self>) {
+        let Some(tree) = self.active_tree.borrow().clone() else { return; };
+        let Some(repo) = self.selected() else { return; };
+        let Some(archive) = selected_text(&self.archive_picker) else { return; };
+        let confirmation = gtk::AlertDialog::builder()
+            .message("Restore archived work?")
+            .detail(format!(
+                "Archive the current work first, then replace the current ticket branch with {archive}. The selected archive remains available. Restored changes are committed snapshots.\n\nClose running Codex sessions and stop editing before continuing."
+            ))
+            .buttons(["Cancel", "Archive current and restore"])
+            .cancel_button(0).default_button(0).modal(true).build();
+        let view = self.clone();
+        confirmation.choose(Some(&self.dialog), None::<&gtk::gio::Cancellable>, move |response| {
+            if !matches!(response, Ok(1)) { return; }
+            view.switch_archived_work(repo.clone(), tree.clone(), archive.clone(), true);
+        });
+    }
+
+    fn switch_archived_work(self: &Rc<Self>, repo: GitRepository, tree: Worktree,
+        target: String, restore: bool)
+    {
+        self.dialog.set_sensitive(false);
+        report(&self.info, "Saving local snapshot…");
+        let (tx, rx) = mpsc::channel();
+        let key = self.key.clone();
+        let repo_path = repo.path.clone();
+        let worker_target = target.clone();
+        let worker_tree = tree.clone();
+        thread::spawn(move || {
+            let path = Path::new(&repo_path);
+            let result = if restore {
+                git::restore_archive(path, &worker_tree, &key, &worker_target)
+            } else {
+                git::restart_worktree(path, &worker_tree, &key, &worker_target)
+            };
+            let _ = tx.send(result.map_err(|error| format!("{error:#}")));
+        });
+        let view = self.clone();
+        poll(rx, move |result| {
+            view.dialog.set_sensitive(true);
+            view.refresh();
+            match result {
+                Ok(archive) => {
+                    let action = if restore { "Restored archived work" } else { "Restarted worktree" };
+                    let mut message = format!("{action}. Previous work saved as {archive}.");
+                    if !restore && let Some(branch) = tree.branch.as_deref() {
+                        view.settings.borrow_mut().remember_worktree_origin(
+                            &repo.path, &tree.path.to_string_lossy(), branch, &target,
+                        );
+                        if let Err(error) = preferences::save_git(&view.settings.borrow()) {
+                            message.push_str(&format!(" Could not save starting point: {error}"));
+                        }
+                    }
+                    if let Err(error) = preferences::record_activity(
+                        &view.site, &view.key, &format!("{action} · {}", repo.name),
+                    ) {
+                        eprintln!("Could not save activity history: {error}");
+                    }
+                    report(&view.info, &message);
+                }
+                Err(error) => report(&view.info, &error),
+            }
+        });
+    }
+
+    fn show_archive_diff(self: &Rc<Self>) {
+        let Some(repo) = self.selected() else { return; };
+        let Some(archive) = selected_text(&self.archive_picker) else { return; };
+        let key = self.key.clone();
+        let (tx, rx) = mpsc::channel();
+        let archive_worker = archive.clone();
+        thread::spawn(move || {
+            let path = Path::new(&repo.path);
+            let base = git::recommended_base(path);
+            let result = git::archive_diff(path, &key, &archive_worker, &base)
+                .map(|diff| (base, diff)).map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result);
+        });
+        let view = self.clone();
+        poll(rx, move |result| match result {
+            Ok((base, diff)) => {
+                let window = gtk::Window::builder()
+                    .title(format!("Archived diff · {archive}"))
+                    .transient_for(&view.dialog).modal(true)
+                    .default_width(900).default_height(650).build();
+                crate::dialog::close_on_escape(&window);
+                let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+                content.append(&label(&format!("Changes since common ancestor with {base}")));
+                let text = gtk::TextView::new();
+                text.set_editable(false);
+                text.set_monospace(true);
+                text.buffer().set_text(if diff.is_empty() { "No changes." } else { &diff });
+                let scroll = gtk::ScrolledWindow::new();
+                scroll.set_vexpand(true);
+                scroll.set_hexpand(true);
+                scroll.set_child(Some(&text));
+                content.append(&scroll);
+                window.set_child(Some(&content));
+                window.present();
+            }
+            Err(error) => report(&view.info, &error),
+        });
+    }
+
+    fn open_archived_work(self: &Rc<Self>) {
+        let Some(repo) = self.selected() else { return; };
+        let Some(archive) = selected_text(&self.archive_picker) else { return; };
+        let Some(id) = archive.rsplit('/').next() else { return; };
+        let destination = expand_home(&self.root.text()).join(&repo.name)
+            .join(".archives").join(&self.key).join(id);
+        let editor = selected_text(&self.editor).unwrap_or_else(|| "code".into());
+        let key = self.key.clone();
+        self.dialog.set_sensitive(false);
+        report(&self.info, "Opening archived snapshot in a separate worktree…");
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result = git::open_archive(Path::new(&repo.path), &key, &archive,
+                &destination, &editor).map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result);
+        });
+        let view = self.clone();
+        poll(rx, move |result| {
+            view.dialog.set_sensitive(true);
+            match result {
+                Ok(()) => report(&view.info, "Archive opened in a separate worktree."),
+                Err(error) => report(&view.info, &error),
+            }
         });
     }
 
@@ -841,6 +1018,26 @@ pub fn show(
     let run_setup = gtk::CheckButton::with_label("Run repository setup once after creating");
     new_box.append(&run_setup);
 
+
+    let archive_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    archive_box.add_css_class("git-dialog-section");
+    archive_box.set_visible(false);
+    let archive_heading = label("ARCHIVED WORK");
+    archive_heading.add_css_class("git-dialog-eyebrow");
+    archive_box.append(&archive_heading);
+    let archive_picker = gtk::DropDown::from_strings(&[]);
+    archive_picker.set_hexpand(true);
+    archive_box.append(&archive_picker);
+    let archive_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let archive_diff = gtk::Button::with_label("View diff");
+    let archive_open = gtk::Button::with_label("Open in editor");
+    let archive_restore = gtk::Button::with_label("Restore…");
+    for action in [&archive_diff, &archive_open, &archive_restore] {
+        archive_actions.append(action);
+    }
+    archive_box.append(&archive_actions);
+    main.append(&archive_box);
+
     let options = gtk::Expander::new(Some("Advanced options"));
     options.add_css_class("git-dialog-options");
     let advanced = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -913,7 +1110,8 @@ pub fn show(
     actions.add_css_class("git-menu-actions");
     let retry = gtk::Button::with_label("Run setup again");
     let remove = gtk::Button::with_label("Remove worktree…");
-    for action in [&retry, &remove] {
+    let restart = gtk::Button::with_label("Restart worktree…");
+    for action in [&retry, &restart, &remove] {
         action.add_css_class("flat");
         action.set_halign(gtk::Align::Fill);
         actions.append(action);
@@ -966,6 +1164,7 @@ pub fn show(
         summary: summary_label, path, existing_branch, existing_box, new_box,
         tree_picker, trees: Rc::new(RefCell::new(Vec::new())), more,
         info, log, log_scroller, create, open, codex, retry, terminal, remove,
+        archive_box, archive_picker, archive_restore,
         active_tree: Rc::new(RefCell::new(None)),
     });
     {
@@ -1122,6 +1321,27 @@ pub fn show(
                 }
             });
         });
+    }
+
+    {
+        let view = view.clone();
+        let menu = actions_popover.clone();
+        restart.connect_clicked(move |_| {
+            menu.popdown();
+            view.confirm_restart();
+        });
+    }
+    {
+        let view = view.clone();
+        archive_diff.connect_clicked(move |_| view.show_archive_diff());
+    }
+    {
+        let view = view.clone();
+        archive_open.connect_clicked(move |_| view.open_archived_work());
+    }
+    {
+        let view = view.clone();
+        view.archive_restore.clone().connect_clicked(move |_| view.confirm_restore());
     }
     view.reload_repositories(preferred);
     dialog.present();
