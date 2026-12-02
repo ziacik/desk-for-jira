@@ -344,7 +344,9 @@ fn indexed_output(worktree: &Path, index: &Path, args: &[&str]) -> Result<String
 // untracked files. Do not modify the real index before creating the archive.
 fn snapshot(worktree: &Path, key: &str) -> Result<(String, String)> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let id = format!("{:020}-{:09}-{}", now.as_secs(), now.subsec_nanos(), std::process::id());
+    let date = gtk::glib::DateTime::from_unix_utc(now.as_secs() as i64)?
+        .format("%Y-%m-%d_%H-%M-%S")?;
+    let id = format!("{date}Z-{:09}-{}", now.subsec_nanos(), std::process::id());
     let archive = format!("{}{id}", archive_prefix(key));
     let git_dir = PathBuf::from(output(worktree, &["rev-parse", "--absolute-git-dir"])?);
     let index = TemporaryIndex(git_dir.join(format!("desk-for-jira-archive-{id}.index")));
