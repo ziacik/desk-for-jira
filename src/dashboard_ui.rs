@@ -558,15 +558,14 @@ struct ReleaseBugQuery {
 fn render_release_bugs(results: &gtk::Box, query: ReleaseBugQuery) {
     let ReleaseBugQuery { account, id, name, date, open, project_request, generation, filters } = query;
     clear(results);
-    let (card, content) = widget_card();
     let title = heading(&name);
     title.remove_css_class("title-3");
     title.add_css_class("title-2");
-    content.append(&title);
+    results.append(&title);
     let release_date = label(&date_label(&date));
     release_date.add_css_class("heading");
     release_date.add_css_class("release-date");
-    content.append(&release_date);
+    results.append(&release_date);
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     let mine = gtk::CheckButton::with_label("My bugs");
     let open_only = gtk::CheckButton::with_label("Not done");
@@ -580,10 +579,9 @@ fn render_release_bugs(results: &gtk::Box, query: ReleaseBugQuery) {
     count.set_xalign(1.0);
     count.add_css_class("dim-label");
     toolbar.append(&count);
-    content.append(&toolbar);
+    results.append(&toolbar);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    content.append(&body);
-    results.append(&card);
+    results.append(&body);
     let bug_request = Rc::new(Cell::new(0u64));
     let load: Rc<dyn Fn()> = {
         let body = body.downgrade();
@@ -678,8 +676,8 @@ fn load_releases(
             .filter(|r| !r.date.is_empty() && r.date.as_str() >= today.as_str())
             .map(|r| r.date.clone()).min());
         let list = gtk::ListBox::new();
-        list.add_css_class("boxed-list");
         list.add_css_class("release-versions");
+        list.set_show_separators(true);
         list.set_selection_mode(gtk::SelectionMode::Single);
         list.set_activate_on_single_click(true);
         let mut initial = None;
