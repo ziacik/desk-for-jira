@@ -1448,7 +1448,8 @@ button.ticket-pr-refresh:hover {
   color: alpha(@window_fg_color, 0.70);
   border-bottom: 1px solid alpha(@window_fg_color, 0.12);
 }
-.release-table {
+.release-table,
+.release-versions {
   background-color: transparent;
 }
 .release-table-line {
