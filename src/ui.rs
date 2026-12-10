@@ -333,7 +333,6 @@ fn scope_button(label: &str, icon: &impl IsA<gtk::Widget>) -> gtk::ToggleButton 
     button
 }
 
-// A question mark clearly denotes issues with no assignee.
 // Exactly one set of native controls is visible. The selected tab is
 // deliberately irrelevant: the strip remains mapped across page switches.
 fn window_controls_visibility(n_pages: i32, detail_visible: bool) -> (bool, bool, bool) {
@@ -341,6 +340,7 @@ fn window_controls_visibility(n_pages: i32, detail_visible: bool) -> (bool, bool
     (!show_strip && !detail_visible, !show_strip && detail_visible, show_strip)
 }
 
+// A question mark clearly denotes issues with no assignee.
 fn unassigned_scope_icon() -> gtk::Label {
     let icon = gtk::Label::new(Some("?"));
     icon.add_css_class("unassigned-question");
