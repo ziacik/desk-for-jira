@@ -333,6 +333,13 @@ fn scope_button(label: &str, icon: &impl IsA<gtk::Widget>) -> gtk::ToggleButton 
     button
 }
 
+// Exactly one set of native controls is visible. The selected tab is
+// deliberately irrelevant: the strip remains mapped across page switches.
+fn window_controls_visibility(n_pages: i32, detail_visible: bool) -> (bool, bool, bool) {
+    let show_strip = n_pages > 1;
+    (!show_strip && !detail_visible, !show_strip && detail_visible, show_strip)
+}
+
 // A question mark clearly denotes issues with no assignee.
 fn unassigned_scope_icon() -> gtk::Label {
     let icon = gtk::Label::new(Some("?"));
@@ -368,9 +375,11 @@ fn build_ui(app: &adw::Application) {
     let header = adw::HeaderBar::new();
     header.add_css_class("pane-header");
     header.add_css_class("board-pane-header");
-    header.set_decoration_layout(Some(WINDOW_DECORATION_LAYOUT));
     header.set_show_start_title_buttons(false);
-    header.set_show_end_title_buttons(true);
+    header.set_show_end_title_buttons(false);
+    let board_controls = gtk::WindowControls::new(gtk::PackType::End);
+    board_controls.set_decoration_layout(Some(WINDOW_DECORATION_LAYOUT));
+    header.pack_end(&board_controls);
     let header_title = adw::WindowTitle::new("Desk for Jira", "Jira issues and boards");
     header.set_title_widget(Some(&header_title));
     let sidebar_toggle = gtk::ToggleButton::builder()
@@ -569,9 +578,12 @@ fn build_ui(app: &adw::Application) {
     let detail_header = adw::HeaderBar::new();
     detail_header.add_css_class("pane-header");
     detail_header.add_css_class("detail-pane-header");
-    detail_header.set_decoration_layout(Some(WINDOW_DECORATION_LAYOUT));
     detail_header.set_show_start_title_buttons(false);
-    detail_header.set_show_end_title_buttons(true);
+    detail_header.set_show_end_title_buttons(false);
+    let detail_controls = gtk::WindowControls::new(gtk::PackType::End);
+    detail_controls.set_decoration_layout(Some(WINDOW_DECORATION_LAYOUT));
+    detail_controls.set_visible(false);
+    detail_header.pack_end(&detail_controls);
     let detail_heading = gtk::Label::new(Some("Ticket"));
     detail_heading.add_css_class("detail-header-key");
     detail_heading.set_xalign(0.5);
@@ -643,12 +655,6 @@ fn build_ui(app: &adw::Application) {
     detail_toolbar.add_top_bar(&detail_header);
     detail_toolbar.set_content(Some(&detail_content));
     detail_panel.append(&detail_toolbar);
-
-    // Move window controls between panes as the inspector is shown or hidden.
-    detail_panel.connect_notify_local(Some("visible"), {
-        let header = header.clone();
-        move |panel, _| header.set_show_end_title_buttons(!panel.is_visible())
-    });
 
     // The sidebar has its own complete surface, including a matching header.
     let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -869,18 +875,41 @@ fn build_ui(app: &adw::Application) {
     let tab_header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     tab_header.append(&tab_bar);
     tab_header.append(&new_review);
-    // Board and inspector headers are not visible on other tabs. Put native
-    // controls in the tab strip on those pages, without adding another row
-    // or duplicating the controls when the board is selected.
+    // When the tab strip exists, keep window controls there for every page.
+    // Switching pages must not hide or recreate the window controls. With
+    // only the board open, retain the split-pane header layout.
     let tab_controls = gtk::WindowControls::new(gtk::PackType::End);
     tab_controls.set_decoration_layout(Some(WINDOW_DECORATION_LAYOUT));
     tab_controls.set_valign(gtk::Align::Center);
     tab_controls.set_visible(false);
     tab_header.append(&tab_controls);
-    tabs.connect_selected_page_notify({
-        let board_tab = board_tab.clone();
-        move |tabs| tab_controls.set_visible(tabs.selected_page().as_ref() != Some(&board_tab))
+    let sync_window_controls = {
+        let board_controls = board_controls.downgrade();
+        let detail_controls = detail_controls.downgrade();
+        let tab_controls = tab_controls.downgrade();
+        let detail_panel = detail_panel.downgrade();
+        let tabs = tabs.downgrade();
+        move || {
+            let (Some(board), Some(detail), Some(strip), Some(panel), Some(tabs)) = (
+                board_controls.upgrade(), detail_controls.upgrade(), tab_controls.upgrade(),
+                detail_panel.upgrade(), tabs.upgrade(),
+            ) else { return };
+            let (show_board, show_detail, show_strip) =
+                window_controls_visibility(tabs.n_pages(), panel.is_visible());
+            board.set_visible(show_board);
+            detail.set_visible(show_detail);
+            strip.set_visible(show_strip);
+        }
+    };
+    tabs.connect_notify_local(Some("n-pages"), {
+        let sync = sync_window_controls.clone();
+        move |_, _| sync()
     });
+    detail_panel.connect_notify_local(Some("visible"), {
+        let sync = sync_window_controls.clone();
+        move |_, _| sync()
+    });
+    sync_window_controls();
     let tabbed_workspace = gtk::Box::new(gtk::Orientation::Vertical, 0);
     tabbed_workspace.set_hexpand(true);
     tabbed_workspace.set_vexpand(true);
@@ -5505,6 +5534,17 @@ mod scope_tests {
             (Key::P, M::CONTROL_MASK | M::SHIFT_MASK | M::SUPER_MASK),
         ] {
             assert!(!is_command_palette_shortcut(key, modifiers));
+        }
+    }
+
+    #[test]
+    fn window_controls_stay_in_tab_strip_until_last_extra_tab_closes() {
+        assert_eq!(window_controls_visibility(1, false), (true, false, false));
+        assert_eq!(window_controls_visibility(1, true), (false, true, false));
+        for pages in [2, 3, 10] {
+            for detail_visible in [false, true] {
+                assert_eq!(window_controls_visibility(pages, detail_visible), (false, false, true));
+            }
         }
     }
 
