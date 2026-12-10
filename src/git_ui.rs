@@ -498,23 +498,78 @@ impl View {
     fn confirm_restart(self: &Rc<Self>) {
         let Some(tree) = self.active_tree.borrow().clone() else { return; };
         let Some(repo) = self.selected() else { return; };
-        let base = git::recommended_base(Path::new(&repo.path));
-        if base == "HEAD" || tree.branch.as_deref() == Some(base.as_str()) {
-            report(&self.info, "No integration branch could be determined for this repository.");
+        let Some(branch) = tree.branch.as_deref() else { return; };
+        let path = Path::new(&repo.path);
+        let bases: Vec<String> = match git::available_bases(path) {
+            Ok(bases) => bases.into_iter()
+                .filter(|base| base != "HEAD" && base != branch).collect(),
+            Err(error) => {
+                report(&self.info, &format!("Cannot list base branches: {error:#}"));
+                return;
+            }
+        };
+        if bases.is_empty() {
+            report(&self.info, "No base branches are available for this repository.");
             return;
         }
-        let confirmation = gtk::AlertDialog::builder()
-            .message("Archive and restart worktree?")
-            .detail(format!(
-                "Save all commits, staged changes and untracked files to a local archive, then restart this branch from the latest {base}.\n\nIgnored files stay in place. If this branch has an upstream or already exists remotely, a new ticket branch is created in the same worktree. The original branch and its PR remain unchanged. Close running Codex sessions and stop editing before continuing."
-            ))
-            .buttons(["Cancel", "Archive and restart"])
-            .cancel_button(0).default_button(0).modal(true).build();
-        let view = self.clone();
-        confirmation.choose(Some(&self.dialog), None::<&gtk::gio::Cancellable>, move |response| {
-            if !matches!(response, Ok(1)) { return; }
-            view.switch_archived_work(repo.clone(), tree.clone(), base.clone(), false);
-        });
+        let origin = self.settings.borrow().worktree_origin(
+            &repo.path, &tree.path.to_string_lossy(), branch,
+        ).map(str::to_owned);
+        let suggested = origin.unwrap_or_else(|| git::recommended_base(path));
+        let selected = bases.iter().position(|base| base == &suggested);
+
+        let window = gtk::Window::builder().title("Archive and restart worktree")
+            .transient_for(&self.dialog).modal(true).default_width(480).build();
+        crate::dialog::close_on_escape(&window);
+        let layout = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        layout.set_margin_start(18);
+        layout.set_margin_end(18);
+        layout.set_margin_top(18);
+        layout.set_margin_bottom(18);
+        let picker = gtk::DropDown::from_strings(&[]);
+        picker.set_enable_search(true);
+        set_choices(&picker, &bases, selected.unwrap_or(0));
+        if selected.is_none() {
+            picker.set_selected(u32::MAX);
+        }
+        layout.append(&field("Restart from base branch", &picker));
+        layout.append(&label(
+            "Save all commits, staged changes and untracked files to a local archive, then restart from the selected branch. Ignored files stay in place. If the ticket branch is published, a new ticket branch is created and the original branch and its PR remain unchanged. Close running Codex sessions and stop editing before continuing."
+        ));
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::End);
+        let cancel = gtk::Button::with_label("Cancel");
+        let restart = gtk::Button::with_label("Archive and restart");
+        restart.add_css_class("destructive-action");
+        restart.set_sensitive(selected.is_some());
+        buttons.append(&cancel);
+        buttons.append(&restart);
+        layout.append(&buttons);
+        window.set_child(Some(&layout));
+        {
+            let restart = restart.downgrade();
+            picker.connect_selected_notify(move |picker| {
+                if let Some(restart) = restart.upgrade() {
+                    restart.set_sensitive(selected_text(picker).is_some());
+                }
+            });
+        }
+        {
+            let window = window.downgrade();
+            cancel.connect_clicked(move |_| {
+                if let Some(window) = window.upgrade() { window.close(); }
+            });
+        }
+        {
+            let window = window.downgrade();
+            let view = self.clone();
+            restart.connect_clicked(move |_| {
+                let Some(base) = selected_text(&picker) else { return; };
+                if let Some(window) = window.upgrade() { window.close(); }
+                view.switch_archived_work(repo.clone(), tree.clone(), base, false);
+            });
+        }
+        window.present();
     }
 
     fn confirm_restore(self: &Rc<Self>) {
