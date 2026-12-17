@@ -68,6 +68,14 @@ pub struct IssueParent {
     pub summary: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedIssue {
+    pub relation: String,
+    pub key: String,
+    pub summary: String,
+    pub status: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Issue {
     pub key: String,
@@ -760,6 +768,28 @@ impl JiraClient {
         parse_issue(&data, None).context("Jira returned an invalid issue response")
     }
 
+    /// Fetch native Jira issue relationships independently of board filters.
+    pub fn linked_issues(&self, key: &str) -> Result<Vec<LinkedIssue>> {
+        let Some((project, number)) = key.split_once('-') else {
+            bail!("Invalid Jira issue key");
+        };
+        ensure!(
+            !project.is_empty()
+                && project.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                && !number.is_empty()
+                && number.bytes().all(|byte| byte.is_ascii_digit()),
+            "Invalid Jira issue key"
+        );
+        let version = if self.account.mode == AuthMode::Cloud { "3" } else { "2" };
+        let path = format!("/rest/api/{version}/issue/{key}");
+        let data = self.read_json(
+            self.http.get(self.url(&path)).query(&[("fields", "issuelinks")])
+        )?;
+        let fields = data.get("fields").and_then(Value::as_object)
+            .context("Jira returned an invalid issue response")?;
+        Ok(parse_linked_issues(fields.get("issuelinks")))
+    }
+
     /// Fetch only current workflow status names for the worktree list.
     /// Unlike full issue retrieval, this avoids descriptions, attachments,
     /// epic enrichment, and any assignee/board filtering.
@@ -1362,6 +1392,33 @@ fn is_legacy_epic_link(field: &Value) -> bool {
         == Some("com.pyxis.greenhopper.jira:gh-epic-link")
 }
 
+fn parse_linked_issues(value: Option<&Value>) -> Vec<LinkedIssue> {
+    let mut result = Vec::new();
+    for link in value.and_then(Value::as_array).into_iter().flatten() {
+        for (issue_field, direction) in [("inwardIssue", "inward"), ("outwardIssue", "outward")] {
+            let Some(issue) = link.get(issue_field) else { continue };
+            let Some(key) = issue.get("key").and_then(Value::as_str).filter(|key| !key.is_empty())
+                else { continue };
+            let relation = link.get("type")
+                .and_then(|kind| kind.get(direction).and_then(Value::as_str)
+                    .filter(|label| !label.is_empty())
+                    .or_else(|| kind.get("name").and_then(Value::as_str).filter(|label| !label.is_empty())))
+                .unwrap_or("Linked issue");
+            let fields = issue.get("fields");
+            let summary = fields.and_then(|f| f.get("summary")).and_then(Value::as_str).unwrap_or("");
+            let status = fields.and_then(|f| f.get("status")).and_then(|s| s.get("name"))
+                .and_then(Value::as_str).unwrap_or("");
+            result.push(LinkedIssue {
+                relation: relation.to_owned(),
+                key: key.to_owned(),
+                summary: summary.to_owned(),
+                status: status.to_owned(),
+            });
+        }
+    }
+    result
+}
+
 fn parse_issue(v: &Value, epic_link_field: Option<&str>) -> Option<Issue> {
     let key = v.get("key")?.as_str()?.to_owned();
     let f = v.get("fields")?;
@@ -1623,6 +1680,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn reads_native_link_types_in_both_directions() {
+        let links = json!([
+            {"type":{"name":"Implementation","inward":"is implemented by","outward":"implements"},
+             "inwardIssue":{"key":"ART-1","fields":{"summary":"First","status":{"name":"Done"}}}},
+            {"type":{"name":"Implementation","inward":"is implemented by","outward":"implements"},
+             "outwardIssue":{"key":"AFB-28","fields":{"summary":"Second","status":{"name":"Open"}}}},
+            {"type":{"name":"Custom relation"},"outwardIssue":{"key":"XYZ-3"}},
+            {"type":{"name":"Malformed"},"inwardIssue":{}}
+        ]);
+        assert_eq!(parse_linked_issues(Some(&links)), vec![
+            LinkedIssue { relation:"is implemented by".into(), key:"ART-1".into(), summary:"First".into(), status:"Done".into() },
+            LinkedIssue { relation:"implements".into(), key:"AFB-28".into(), summary:"Second".into(), status:"Open".into() },
+            LinkedIssue { relation:"Custom relation".into(), key:"XYZ-3".into(), summary:"".into(), status:"".into() },
+        ]);
+        assert!(parse_linked_issues(None).is_empty());
+        assert!(parse_linked_issues(Some(&Value::Null)).is_empty());
+        assert!(parse_linked_issues(Some(&json!([]))).is_empty());
+    }
 
     #[test]
     fn reads_current_statuses_without_guessing_for_missing_issues() {
