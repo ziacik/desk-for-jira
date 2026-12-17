@@ -18,7 +18,7 @@ use crate::{
     issue_detail,
     jira_inbox,
     command_palette::{self, PaletteCommand, PaletteItem},
-    jira::{Attachment, AuthMode, Credentials, Issue, IssueComment, IssueTransition, JiraClient, JiraTransitionError, Project, ProjectStatus, StatusCategory},
+    jira::{Attachment, AuthMode, Credentials, Issue, IssueComment, IssueTransition, JiraClient, JiraTransitionError, LinkedIssue, Project, ProjectStatus, StatusCategory},
     transition_ui,
     preferences::{self, BoardSettings, IssueScope, UiLayout, ViewSettings},
     secrets,
@@ -75,6 +75,7 @@ struct Ui {
     comments_box: Rc<RefCell<gtk::Box>>,
     comments_request: Rc<Cell<u64>>,
     children_box: Rc<RefCell<gtk::Box>>,
+    linked_issues_box: Rc<RefCell<gtk::Box>>,
     children_request: Rc<Cell<u64>>,
     detail_actions: gtk::Box,
     detail_request: Rc<Cell<u64>>,
@@ -307,6 +308,7 @@ enum Event {
     ImageLoaded(u64, String, String, Result<Vec<u8>, String>),
     CommentsLoaded(u64, u64, String, Result<Vec<IssueComment>, String>),
     ChildrenLoaded(u64, u64, String, Result<Vec<Issue>, String>),
+    LinkedIssuesLoaded(u64, u64, String, Result<Vec<LinkedIssue>, String>),
     TransitionsLoaded(u64, u64, String, Result<Vec<IssueTransition>, String>),
     TransitionFinished(u64, String, IssueTransition, Result<(), TransitionFailure>),
     Disconnected(u64, Result<(), String>),
@@ -943,6 +945,7 @@ fn build_ui(app: &adw::Application) {
         development, pull_requests, comments_box: Rc::new(RefCell::new(gtk::Box::new(gtk::Orientation::Vertical, 10))),
         comments_request: Rc::new(Cell::new(0)),
         children_box: Rc::new(RefCell::new(gtk::Box::new(gtk::Orientation::Vertical, 9))),
+        linked_issues_box: Rc::new(RefCell::new(gtk::Box::new(gtk::Orientation::Vertical, 9))),
         children_request: Rc::new(Cell::new(0)),
         detail_actions, detail_panel, detail_heading, history_back, history_forward,
         issue_history: Rc::new(RefCell::new(IssueHistory::default())),
@@ -2029,6 +2032,22 @@ fn handle_event(ui: &Ui, state: &Rc<RefCell<State>>, sender: &Sender<Event>, eve
                 Err(error) => {
                     issue_detail::show_comments_error(&ui.comments_box.borrow(), &error);
                 }
+            }
+        }
+        Event::LinkedIssuesLoaded(id, request, key, result) => {
+            if state.borrow().generation != id
+                || ui.children_request.get() != request
+                || ui.selected_issue.borrow().as_deref() != Some(key.as_str())
+            {
+                return;
+            }
+            match result {
+                Ok(links) => issue_detail::render_linked_issues(
+                    &ui.linked_issues_box.borrow(), &links, &issue_link_handler(ui),
+                ),
+                Err(error) => issue_detail::show_linked_issues_error(
+                    &ui.linked_issues_box.borrow(), &error,
+                ),
             }
         }
         Event::ChildrenLoaded(id, request, key, result) => {
@@ -4766,6 +4785,7 @@ fn render_issue_detail(ui: &Ui, issue: &Issue, base_url: &str) {
     *ui.image_slots.borrow_mut() = detail.images;
     *ui.comments_box.borrow_mut() = detail.comments;
     *ui.children_box.borrow_mut() = detail.children;
+    *ui.linked_issues_box.borrow_mut() = detail.linked_issues;
 }
 
 fn request_issue_comments(ui: &Ui, account: Option<Credentials>, generation: u64, key: &str) {
@@ -4790,6 +4810,16 @@ fn request_issue_children(ui: &Ui, account: Option<Credentials>, generation: u64
     let request = ui.children_request.get().wrapping_add(1);
     ui.children_request.set(request);
     let Some(account) = account else { return };
+    // Load native links independently so a slow child query cannot delay them.
+    let link_account = account.clone();
+    let link_events = ui.events.clone();
+    let link_key = key.to_owned();
+    thread::spawn(move || {
+        let result = JiraClient::new(link_account)
+            .and_then(|client| client.linked_issues(&link_key))
+            .map_err(|error| error.to_string());
+        let _ = link_events.send(Event::LinkedIssuesLoaded(generation, request, link_key, result));
+    });
     let events = ui.events.clone();
     let key = key.to_owned();
     thread::spawn(move || {
