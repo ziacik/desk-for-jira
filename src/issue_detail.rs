@@ -83,10 +83,10 @@ fn ticket_relation_button(
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let title = gtk::Box::new(gtk::Orientation::Vertical, 3);
     title.set_hexpand(true);
-    let key = gtk::Label::new(Some(key));
-    key.add_css_class("detail-child-key");
-    key.set_xalign(0.0);
-    title.append(&key);
+    let key_label = gtk::Label::new(Some(key));
+    key_label.add_css_class("detail-child-key");
+    key_label.set_xalign(0.0);
+    title.append(&key_label);
     let summary = gtk::Label::new(Some(summary));
     summary.add_css_class("detail-child-summary");
     summary.set_wrap(true);
