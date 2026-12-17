@@ -1,10 +1,10 @@
-use std::{collections::{HashMap, HashSet}, rc::Rc};
+use std::{collections::{BTreeMap, HashMap, HashSet}, rc::Rc};
 
 use adw::prelude::*;
 use gtk::glib;
 use serde_json::Value;
 
-use crate::{issue_links, jira::{Attachment, Issue, IssueComment}};
+use crate::{issue_links, jira::{Attachment, Issue, IssueComment, LinkedIssue}};
 
 pub type ImageSlots = HashMap<String, Vec<(gtk::Box, String)>>;
 pub type OpenIssueLink = Rc<dyn Fn(&str)>;
@@ -13,6 +13,7 @@ pub struct DetailRender {
     pub images: ImageSlots,
     pub comments: gtk::Box,
     pub children: gtk::Box,
+    pub linked_issues: gtk::Box,
     pub local_labels: gtk::Box,
 }
 
@@ -70,6 +71,86 @@ fn issue_relation_row(
     row
 }
 
+fn ticket_relation_button(
+    key: &str,
+    summary: &str,
+    status: &str,
+    on_issue_link: &OpenIssueLink,
+) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.add_css_class("detail-child-link");
+    button.set_tooltip_text(Some(&format!("Open {}", key)));
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let title = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    title.set_hexpand(true);
+    let key = gtk::Label::new(Some(key));
+    key.add_css_class("detail-child-key");
+    key.set_xalign(0.0);
+    title.append(&key);
+    let summary = gtk::Label::new(Some(summary));
+    summary.add_css_class("detail-child-summary");
+    summary.set_wrap(true);
+    summary.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    summary.set_xalign(0.0);
+    title.append(&summary);
+    content.append(&title);
+    let status = gtk::Label::new(Some(status));
+    status.add_css_class("detail-child-status");
+    status.set_valign(gtk::Align::Center);
+    content.append(&status);
+    button.set_child(Some(&content));
+    let key = key.to_owned();
+    let on_issue_link = on_issue_link.clone();
+    button.connect_clicked(move |_| on_issue_link(&key));
+    button
+}
+
+pub fn render_linked_issues(
+    container: &gtk::Box,
+    links: &[LinkedIssue],
+    on_issue_link: &OpenIssueLink,
+) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+    if links.is_empty() {
+        container.set_visible(false);
+        return;
+    }
+    container.append(&section_heading("Linked issues", "view-list-symbolic", Some(links.len())));
+    let mut groups: BTreeMap<&str, Vec<&LinkedIssue>> = BTreeMap::new();
+    for link in links {
+        groups.entry(link.relation.as_str()).or_default().push(link);
+    }
+    for (relation, issues) in groups {
+        let group = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let caption = gtk::Label::new(Some(relation));
+        caption.add_css_class("detail-relation-caption");
+        caption.set_xalign(0.0);
+        caption.set_wrap(true);
+        group.append(&caption);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        list.add_css_class("detail-children-list");
+        for issue in issues {
+            list.append(&ticket_relation_button(
+                &issue.key, &issue.summary, &issue.status, on_issue_link,
+            ));
+        }
+        group.append(&list);
+        container.append(&group);
+    }
+    container.set_visible(true);
+}
+
+pub fn show_linked_issues_error(container: &gtk::Box, error: &str) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+    container.append(&section_heading("Linked issues", "view-list-symbolic", None));
+    add_text(container, &format!("Could not load linked issues: {error}"), "detail-empty");
+    container.set_visible(true);
+}
+
 pub fn render_children(
     container: &gtk::Box,
     children: &[Issue],
@@ -89,31 +170,7 @@ pub fn render_children(
     let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
     list.add_css_class("detail-children-list");
     for issue in children {
-        let button = gtk::Button::new();
-        button.add_css_class("detail-child-link");
-        button.set_tooltip_text(Some(&format!("Open {}", issue.key)));
-        let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        let title = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        title.set_hexpand(true);
-        let key = gtk::Label::new(Some(&issue.key));
-        key.add_css_class("detail-child-key");
-        key.set_xalign(0.0);
-        title.append(&key);
-        let summary = gtk::Label::new(Some(&issue.summary));
-        summary.add_css_class("detail-child-summary");
-        summary.set_wrap(true);
-        summary.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        summary.set_xalign(0.0);
-        title.append(&summary);
-        content.append(&title);
-        let status = gtk::Label::new(Some(&issue.status));
-        status.add_css_class("detail-child-status");
-        status.set_valign(gtk::Align::Center);
-        content.append(&status);
-        button.set_child(Some(&content));
-        let key = issue.key.clone();
-        let on_issue_link = on_issue_link.clone();
-        button.connect_clicked(move |_| on_issue_link(&key));
+        let button = ticket_relation_button(&issue.key, &issue.summary, &issue.status, on_issue_link);
         list.append(&button);
     }
     container.append(&list);
@@ -274,6 +331,11 @@ pub fn render(
     children.set_visible(false);
     content.append(&children);
 
+    let linked_issues = gtk::Box::new(gtk::Orientation::Vertical, 9);
+    linked_issues.add_css_class("detail-section");
+    linked_issues.set_visible(false);
+    content.append(&linked_issues);
+
     let section = gtk::Box::new(gtk::Orientation::Vertical, 12);
     section.add_css_class("detail-section");
     section.append(&section_heading("Description", "text-x-generic-symbolic", None));
@@ -336,7 +398,7 @@ pub fn render(
     comments_section.append(&comments);
     content.append(&comments_section);
 
-    DetailRender { images: slots, comments, children, local_labels }
+    DetailRender { images: slots, comments, children, linked_issues, local_labels }
 }
 
 pub fn show_comments_loading(container: &gtk::Box) {
